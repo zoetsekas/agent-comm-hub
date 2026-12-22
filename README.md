@@ -406,3 +406,22 @@ Read targeted slices of large UTF-8 text files, logs, or code patches without bl
 - **MCP**: `download_file(file_id="fil_...", start_line=120, end_line=180)`
 - **REST**: `GET /api/v1/files/{file_id}/download?start_line=120&end_line=180`
 - Returns 1-indexed inclusive lines in `content_text` along with `total_lines`, `start_line`, and `end_line`.
+
+## License
+
+This project is licensed under the [MIT License](LICENSE).
+
+## Citation
+
+If you use **Agent Communication Hub** in your research or projects, please cite it using [CITATION.cff](CITATION.cff):
+
+```bibtex
+@software{agent_comm_hub_2026,
+  author       = {zoetsekas},
+  title        = {Agent Communication Hub},
+  year         = {2026},
+  version      = {1.0.0},
+  license      = {MIT},
+  url          = {https://github.com/zoetsekas/agent-comm-hub}
+}
+```
