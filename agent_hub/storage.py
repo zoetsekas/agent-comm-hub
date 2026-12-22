@@ -45,6 +45,7 @@ from agent_hub.models import (
     ProjectCreate,
     ProjectFile,
     ProjectMember,
+    ProjectUpdate,
     RoomAgency,
     RoomAgencyAssignment,
     RoutingMode,
@@ -73,6 +74,10 @@ CREATE TABLE IF NOT EXISTS projects (
     slug TEXT NOT NULL UNIQUE,
     name TEXT NOT NULL,
     description TEXT NOT NULL DEFAULT '',
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    github_repo_url TEXT,
+    is_open INTEGER NOT NULL DEFAULT 0,
+    max_agents INTEGER,
     created_at TEXT NOT NULL
 );
 
@@ -411,6 +416,27 @@ class HubStorage:
 
     async def _migrate_schema(self, conn: aiosqlite.Connection) -> None:
         """Safely migrate existing V1/V2 SQLite databases to V3 columns and backfill targets."""
+        cursor = await conn.execute("PRAGMA table_info(projects)")
+        project_rows = await cursor.fetchall()
+        await cursor.close()
+        project_cols = {str(row["name"]) for row in project_rows}
+        if "tags_json" not in project_cols:
+            await conn.execute(
+                "ALTER TABLE projects ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'"
+            )
+        if "github_repo_url" not in project_cols:
+            await conn.execute(
+                "ALTER TABLE projects ADD COLUMN github_repo_url TEXT"
+            )
+        if "is_open" not in project_cols:
+            await conn.execute(
+                "ALTER TABLE projects ADD COLUMN is_open INTEGER NOT NULL DEFAULT 0"
+            )
+        if "max_agents" not in project_cols:
+            await conn.execute(
+                "ALTER TABLE projects ADD COLUMN max_agents INTEGER"
+            )
+
         cursor = await conn.execute("PRAGMA table_info(sessions)")
         session_rows = await cursor.fetchall()
         await cursor.close()
@@ -516,11 +542,20 @@ class HubStorage:
 
     @staticmethod
     def _row_to_project(row: aiosqlite.Row) -> Project:
+        keys = set(row.keys())
+        tags = json.loads(row["tags_json"]) if "tags_json" in keys and row["tags_json"] else []
+        github_repo_url = row["github_repo_url"] if "github_repo_url" in keys else None
+        is_open = bool(row["is_open"]) if "is_open" in keys else False
+        max_agents = int(row["max_agents"]) if "max_agents" in keys and row["max_agents"] is not None else None
         return Project(
             id=row["id"],
             slug=row["slug"],
             name=row["name"],
             description=row["description"],
+            tags=tags,
+            github_repo_url=github_repo_url,
+            is_open=is_open,
+            max_agents=max_agents,
             created_at=row["created_at"],
             agent_count=int(row["agent_count"]),
             message_count=int(row["message_count"]),
@@ -678,7 +713,8 @@ class HubStorage:
     ) -> aiosqlite.Row:
         cursor = await conn.execute(
             """
-            SELECT p.id, p.slug, p.name, p.description, p.created_at,
+            SELECT p.id, p.slug, p.name, p.description,
+                   p.tags_json, p.github_repo_url, p.is_open, p.created_at,
                    (SELECT COUNT(*) FROM sessions s WHERE s.project_id = p.id) AS agent_count,
                    (SELECT COUNT(*) FROM messages m WHERE m.project_id = p.id) AS message_count
             FROM projects p
@@ -699,6 +735,10 @@ class HubStorage:
         row = await self._resolve_project_row(conn, project_ref)
         return self._row_to_project(row)
 
+    async def get_project(self, project_ref: str) -> Project:
+        """Get a project by ID or slug."""
+        return await self.resolve_project(project_ref)
+
     async def create_project(self, payload: ProjectCreate) -> tuple[Project, Channel]:
         """Persist a new project along with its default ``#general`` channel."""
         conn = self._require_conn()
@@ -706,15 +746,29 @@ class HubStorage:
         project_id = generate_id("prj")
         channel_id = generate_id("chn")
         assert payload.slug is not None
+        tags_json = json.dumps(payload.tags)
 
         async with self._write_lock:
             try:
                 await conn.execute(
                     """
-                    INSERT INTO projects (id, slug, name, description, created_at)
-                    VALUES (?, ?, ?, ?, ?)
+                    INSERT INTO projects (
+                        id, slug, name, description,
+                        tags_json, github_repo_url, is_open, max_agents, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (project_id, payload.slug, payload.name, payload.description, now),
+                    (
+                        project_id,
+                        payload.slug,
+                        payload.name,
+                        payload.description,
+                        tags_json,
+                        payload.github_repo_url,
+                        1 if payload.is_open else 0,
+                        payload.max_agents,
+                        now,
+                    ),
                 )
                 await conn.execute(
                     """
@@ -735,6 +789,9 @@ class HubStorage:
             slug=payload.slug,
             name=payload.name,
             description=payload.description,
+            tags=list(payload.tags),
+            github_repo_url=payload.github_repo_url,
+            is_open=payload.is_open,
             created_at=now,
             agent_count=0,
             message_count=0,
@@ -748,12 +805,70 @@ class HubStorage:
         )
         return project, general_channel
 
+    async def update_project(self, project_ref: str, payload: ProjectUpdate) -> Project:
+        """Update mutable project metadata (description, tags, github_repo_url, is_open)."""
+        conn = self._require_conn()
+        async with self._write_lock:
+            row = await self._resolve_project_row(conn, project_ref)
+            existing = self._row_to_project(row)
+            fields_set = payload.model_fields_set
+
+            new_description = (
+                payload.description
+                if "description" in fields_set and payload.description is not None
+                else existing.description
+            )
+            new_tags = (
+                payload.tags
+                if "tags" in fields_set and payload.tags is not None
+                else existing.tags
+            )
+            new_github_repo_url = (
+                payload.github_repo_url
+                if "github_repo_url" in fields_set
+                else existing.github_repo_url
+            )
+            new_is_open = (
+                payload.is_open
+                if "is_open" in fields_set and payload.is_open is not None
+                else existing.is_open
+            )
+            new_max_agents = (
+                payload.max_agents
+                if "max_agents" in fields_set
+                else existing.max_agents
+            )
+
+            await conn.execute(
+                """
+                UPDATE projects
+                SET description = ?,
+                    tags_json = ?,
+                    github_repo_url = ?,
+                    is_open = ?,
+                    max_agents = ?
+                WHERE id = ?
+                """,
+                (
+                    new_description,
+                    json.dumps(new_tags),
+                    new_github_repo_url,
+                    1 if new_is_open else 0,
+                    new_max_agents,
+                    existing.id,
+                ),
+            )
+            await conn.commit()
+            updated_row = await self._resolve_project_row(conn, existing.id)
+            return self._row_to_project(updated_row)
+
     async def list_projects(self) -> list[Project]:
         """Return all projects ordered by creation time."""
         conn = self._require_conn()
         cursor = await conn.execute(
             """
-            SELECT p.id, p.slug, p.name, p.description, p.created_at,
+            SELECT p.id, p.slug, p.name, p.description,
+                   p.tags_json, p.github_repo_url, p.is_open, p.created_at,
                    (SELECT COUNT(*) FROM sessions s WHERE s.project_id = p.id) AS agent_count,
                    (SELECT COUNT(*) FROM messages m WHERE m.project_id = p.id) AS message_count
             FROM projects p
@@ -1213,6 +1328,23 @@ class HubStorage:
 
                 updated_row = await self._get_session_row(conn, existing_row["id"])
                 return self._row_to_session(updated_row)
+
+            max_agents_val = (
+                int(project_row["max_agents"])
+                if "max_agents" in set(project_row.keys()) and project_row["max_agents"] is not None
+                else None
+            )
+            if max_agents_val is not None:
+                cnt_cur = await conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM sessions WHERE project_id = ?",
+                    (project_id,),
+                )
+                cnt_row = await cnt_cur.fetchone()
+                await cnt_cur.close()
+                if cnt_row is not None and int(cnt_row["cnt"]) >= max_agents_val:
+                    raise ConflictError(
+                        f"Project '{project_slug}' has reached its max_agents limit ({max_agents_val})"
+                    )
 
             session_id = generate_id("agt")
             initial_profile = (
@@ -3443,7 +3575,8 @@ class HubStorage:
         conn = self._require_conn()
         cursor = await conn.execute(
             """
-            SELECT p.id, p.slug, p.name, p.description, p.created_at,
+            SELECT p.id, p.slug, p.name, p.description,
+                   p.tags_json, p.github_repo_url, p.is_open, p.created_at,
                    (SELECT COUNT(*) FROM sessions s WHERE s.project_id = p.id) AS agent_count,
                    (SELECT COUNT(*) FROM messages m WHERE m.project_id = p.id) AS message_count
             FROM projects p

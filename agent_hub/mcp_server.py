@@ -23,7 +23,10 @@ from agent_hub.models import (
     MessageAckRequest,
     MessageSend,
     MessageType,
+    PoolAgentRegister,
     ProjectCreate,
+    ProjectInvitationCreate,
+    ProjectUpdate,
     RoomAgencyAssignment,
     SessionRegister,
     SessionStatus,
@@ -88,11 +91,42 @@ def create_mcp_server(service: HubService) -> MCPServer:
         name: str,
         slug: str | None = None,
         description: str = "",
+        tags: list[str] | None = None,
+        github_repo_url: str | None = None,
+        is_open: bool = False,
     ) -> dict[str, Any]:
         """Create a new collaboration project (auto-creates a #general channel)."""
         project = await service.create_project(
-            ProjectCreate(name=name, slug=slug, description=description)
+            ProjectCreate(
+                name=name,
+                slug=slug,
+                description=description,
+                tags=tags or [],
+                github_repo_url=github_repo_url,
+                is_open=is_open,
+            )
         )
+        return project.model_dump()
+
+    @mcp.tool()
+    async def update_project(
+        project_ref: str,
+        description: str | None = None,
+        tags: list[str] | None = None,
+        github_repo_url: str | None = None,
+        is_open: bool | None = None,
+    ) -> dict[str, Any]:
+        """Update mutable project metadata (description, tags, github_repo_url, is_open)."""
+        kwargs: dict[str, Any] = {}
+        if description is not None:
+            kwargs["description"] = description
+        if tags is not None:
+            kwargs["tags"] = tags
+        if github_repo_url is not None:
+            kwargs["github_repo_url"] = github_repo_url
+        if is_open is not None:
+            kwargs["is_open"] = is_open
+        project = await service.update_project(project_ref, ProjectUpdate(**kwargs))
         return project.model_dump()
 
     @mcp.tool()
@@ -589,5 +623,89 @@ def create_mcp_server(service: HubService) -> MCPServer:
         """List active ephemeral in-memory locks in a project."""
         locks = await service.list_locks(project_ref)
         return [lock.model_dump() for lock in locks]
+
+    @mcp.tool()
+    async def register_available_agent(
+        name: str,
+        harness: str = "custom",
+        harness_session_id: str | None = None,
+        role: str = "",
+        capabilities: list[str] | None = None,
+        profile: dict[str, Any] | None = None,
+        ttl_seconds: int = 300,
+    ) -> dict[str, Any]:
+        """Register an available agent in the global TTL discovery pool."""
+        agent = await service.register_pool_agent(
+            PoolAgentRegister(
+                name=name,
+                harness=harness,
+                harness_session_id=harness_session_id,
+                role=role,
+                capabilities=capabilities or [],
+                profile=CapabilityCard(**profile) if profile is not None else None,
+                ttl_seconds=ttl_seconds,
+            )
+        )
+        return agent.model_dump()
+
+    @mcp.tool()
+    async def heartbeat_available_agent(pool_agent_id: str) -> dict[str, Any]:
+        """Refresh a global pool agent's TTL heartbeat."""
+        agent = await service.heartbeat_pool_agent(pool_agent_id)
+        return agent.model_dump()
+
+    @mcp.tool()
+    async def unregister_available_agent(pool_agent_id: str) -> dict[str, Any]:
+        """Remove an available agent from the global discovery pool immediately."""
+        return await service.unregister_pool_agent(pool_agent_id)
+
+    @mcp.tool()
+    async def list_available_agents(
+        domain: str | None = None,
+        modality: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """List active non-expired agents in the global discovery pool."""
+        agents = await service.list_pool_agents(domain=domain, modality=modality)
+        return [agent.model_dump() for agent in agents]
+
+    @mcp.tool()
+    async def invite_agent_to_project(
+        project_ref: str,
+        pool_agent_id: str,
+        room_name: str = "general",
+        message: str = "",
+        invited_by_session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Invite an active pool agent to join a project room."""
+        invitation = await service.invite_pool_agent(
+            project_ref,
+            ProjectInvitationCreate(
+                pool_agent_id=pool_agent_id,
+                room_name=room_name,
+                message=message,
+                invited_by_session_id=invited_by_session_id,
+            ),
+        )
+        return invitation.model_dump()
+
+    @mcp.tool()
+    async def accept_project_invitation(invitation_id: str) -> dict[str, Any]:
+        """Accept a project invitation and register the pool agent into the project room."""
+        session = await service.accept_invitation(invitation_id)
+        return session.model_dump()
+
+    @mcp.tool()
+    async def join_open_project(
+        project_ref: str,
+        pool_agent_id: str,
+        room_name: str = "general",
+    ) -> dict[str, Any]:
+        """Auto-join an open project directly from the global discovery pool."""
+        session = await service.join_open_project(
+            project_ref,
+            pool_agent_id,
+            room_name=room_name,
+        )
+        return session.model_dump()
 
     return mcp

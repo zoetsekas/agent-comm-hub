@@ -173,12 +173,46 @@ def create_stdio_bridge(
         name: str,
         slug: str | None = None,
         description: str = "",
+        tags: list[str] | None = None,
+        github_repo_url: str | None = None,
+        is_open: bool = False,
     ) -> dict[str, Any]:
         """Create a new project workspace (auto-creates a #general channel)."""
-        body: dict[str, Any] = {"name": name, "description": description}
+        body: dict[str, Any] = {
+            "name": name,
+            "description": description,
+            "tags": tags or [],
+            "is_open": is_open,
+        }
         if slug is not None:
             body["slug"] = slug
+        if github_repo_url is not None:
+            body["github_repo_url"] = github_repo_url
         return await _call("POST", "/api/v1/projects", json_body=body)
+
+    @mcp.tool()
+    async def update_project(
+        project_ref: str,
+        description: str | None = None,
+        tags: list[str] | None = None,
+        github_repo_url: str | None = None,
+        is_open: bool | None = None,
+    ) -> dict[str, Any]:
+        """Update mutable project metadata (description, tags, github_repo_url, is_open)."""
+        body: dict[str, Any] = {}
+        if description is not None:
+            body["description"] = description
+        if tags is not None:
+            body["tags"] = tags
+        if github_repo_url is not None:
+            body["github_repo_url"] = github_repo_url
+        if is_open is not None:
+            body["is_open"] = is_open
+        return await _call(
+            "PATCH",
+            f"/api/v1/projects/{_encode_segment(project_ref)}",
+            json_body=body,
+        )
 
     @mcp.tool()
     async def register_session(
@@ -722,6 +756,101 @@ def create_stdio_bridge(
         return await _call(
             "GET",
             f"/api/v1/projects/{_encode_segment(project_ref)}/locks",
+        )
+
+    @mcp.tool()
+    async def register_available_agent(
+        name: str,
+        harness: str = "custom",
+        harness_session_id: str | None = None,
+        role: str = "",
+        capabilities: list[str] | None = None,
+        profile: dict[str, Any] | None = None,
+        ttl_seconds: int = 300,
+    ) -> dict[str, Any]:
+        """Register an available agent in the global TTL discovery pool."""
+        body: dict[str, Any] = {
+            "name": name,
+            "harness": harness,
+            "role": role,
+            "capabilities": capabilities or [],
+            "ttl_seconds": ttl_seconds,
+        }
+        if harness_session_id is not None:
+            body["harness_session_id"] = harness_session_id
+        if profile is not None:
+            body["profile"] = profile
+        return await _call("POST", "/api/v1/pool/agents", json_body=body)
+
+    @mcp.tool()
+    async def heartbeat_available_agent(pool_agent_id: str) -> dict[str, Any]:
+        """Refresh a global pool agent's TTL heartbeat."""
+        return await _call(
+            "POST",
+            f"/api/v1/pool/agents/{_encode_segment(pool_agent_id)}/heartbeat",
+        )
+
+    @mcp.tool()
+    async def unregister_available_agent(pool_agent_id: str) -> dict[str, Any]:
+        """Remove an available agent from the global discovery pool immediately."""
+        return await _call(
+            "DELETE",
+            f"/api/v1/pool/agents/{_encode_segment(pool_agent_id)}",
+        )
+
+    @mcp.tool()
+    async def list_available_agents(
+        domain: str | None = None,
+        modality: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """List active non-expired agents in the global discovery pool."""
+        return await _call(
+            "GET",
+            "/api/v1/pool/agents",
+            params={"domain": domain, "modality": modality},
+        )
+
+    @mcp.tool()
+    async def invite_agent_to_project(
+        project_ref: str,
+        pool_agent_id: str,
+        room_name: str = "general",
+        message: str = "",
+        invited_by_session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Invite an active pool agent to join a project room."""
+        body: dict[str, Any] = {
+            "pool_agent_id": pool_agent_id,
+            "room_name": room_name,
+            "message": message,
+        }
+        if invited_by_session_id is not None:
+            body["invited_by_session_id"] = invited_by_session_id
+        return await _call(
+            "POST",
+            f"/api/v1/projects/{_encode_segment(project_ref)}/invitations",
+            json_body=body,
+        )
+
+    @mcp.tool()
+    async def accept_project_invitation(invitation_id: str) -> dict[str, Any]:
+        """Accept a project invitation and register the pool agent into the project room."""
+        return await _call(
+            "POST",
+            f"/api/v1/invitations/{_encode_segment(invitation_id)}/accept",
+        )
+
+    @mcp.tool()
+    async def join_open_project(
+        project_ref: str,
+        pool_agent_id: str,
+        room_name: str = "general",
+    ) -> dict[str, Any]:
+        """Auto-join an open project directly from the global discovery pool."""
+        return await _call(
+            "POST",
+            f"/api/v1/projects/{_encode_segment(project_ref)}/join-open",
+            params={"pool_agent_id": pool_agent_id, "room_name": room_name},
         )
 
     return mcp

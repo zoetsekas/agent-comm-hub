@@ -20,6 +20,7 @@ from agent_hub.models import (
     AgentSession,
     Artifact,
     ArtifactUpsert,
+    CapabilityCard,
     Channel,
     ChannelCreate,
     ConflictError,
@@ -37,10 +38,15 @@ from agent_hub.models import (
     MessageSend,
     NotFoundError,
     PermissionDeniedError,
+    PoolAgent,
+    PoolAgentRegister,
     Project,
     ProjectCreate,
     ProjectFile,
+    ProjectInvitation,
+    ProjectInvitationCreate,
     ProjectMember,
+    ProjectUpdate,
     ResourceLock,
     RoomAgency,
     RoomAgencyAssignment,
@@ -51,6 +57,8 @@ from agent_hub.models import (
     UserToken,
     UserTokenCreated,
     ValidationError,
+    generate_id,
+    slugify,
 )
 from agent_hub.storage import HubStorage
 
@@ -73,6 +81,8 @@ class HubService:
             else EventBroker()
         )
         self._locks: dict[tuple[str, str], tuple[ResourceLock, float]] = {}
+        self._pool_agents: dict[str, tuple[PoolAgent, float]] = {}
+        self._invitations: dict[str, ProjectInvitation] = {}
 
     async def startup(self) -> None:
         """Prepare storage directories and initialize the SQLite database."""
@@ -110,6 +120,19 @@ class HubService:
     async def get_project(self, project_ref: str) -> Project:
         """Resolve a project by ID or slug."""
         return await self.storage.resolve_project(project_ref)
+
+    async def update_project(self, project_ref: str, payload: ProjectUpdate) -> Project:
+        """Update project metadata and publish ``project.updated``."""
+        project = await self.storage.update_project(project_ref, payload)
+        self.broker.publish(
+            HubEvent(
+                event_type="project.updated",
+                project_id=project.id,
+                data=project.model_dump(),
+            )
+        )
+        logger.info("Updated project %s (%s)", project.slug, project.id)
+        return project
 
     async def create_channel(self, project_ref: str, payload: ChannelCreate) -> Channel:
         """Create a channel in a project and publish ``channel.created``."""
@@ -765,3 +788,237 @@ class HubService:
     async def list_projects_for_user(self, user_id: str) -> list[Project]:
         """List projects belonging to a user."""
         return await self.storage.list_projects_for_user(user_id)
+
+    def _prune_expired_pool_agents(self, now_mono: float | None = None) -> None:
+        """Remove expired in-memory global pool agents lazily."""
+        current = time.monotonic() if now_mono is None else now_mono
+        expired_ids = [
+            agent_id
+            for agent_id, (_agent, expiry) in self._pool_agents.items()
+            if expiry <= current
+        ]
+        for agent_id in expired_ids:
+            del self._pool_agents[agent_id]
+
+    async def register_pool_agent(self, payload: PoolAgentRegister) -> PoolAgent:
+        """Register or refresh an available agent in the global TTL discovery pool."""
+        now_mono = time.monotonic()
+        self._prune_expired_pool_agents(now_mono)
+
+        now_dt = datetime.now(UTC)
+        now_iso = now_dt.isoformat().replace("+00:00", "Z")
+        expires_iso = (
+            now_dt + timedelta(seconds=payload.ttl_seconds)
+        ).isoformat().replace("+00:00", "Z")
+
+        existing_id: str | None = None
+        existing_registered_at: str | None = None
+        if payload.harness_session_id is not None:
+            for agent_id, (existing_agent, _expiry) in self._pool_agents.items():
+                if (
+                    existing_agent.harness == payload.harness
+                    and existing_agent.harness_session_id == payload.harness_session_id
+                ):
+                    existing_id = agent_id
+                    existing_registered_at = existing_agent.registered_at
+                    break
+
+        pool_agent_id = existing_id or generate_id("agt_pool")
+        registered_at = existing_registered_at or now_iso
+        profile = (
+            payload.profile
+            if payload.profile is not None
+            else CapabilityCard(domains=payload.capabilities)
+        )
+
+        agent = PoolAgent(
+            id=pool_agent_id,
+            name=payload.name,
+            harness=payload.harness,
+            harness_session_id=payload.harness_session_id,
+            role=payload.role,
+            capabilities=list(payload.capabilities),
+            profile=profile,
+            ttl_seconds=payload.ttl_seconds,
+            registered_at=registered_at,
+            last_heartbeat_at=now_iso,
+            expires_at=expires_iso,
+        )
+        self._pool_agents[pool_agent_id] = (agent, now_mono + payload.ttl_seconds)
+        return agent
+
+    async def heartbeat_pool_agent(self, pool_agent_id: str) -> PoolAgent:
+        """Refresh a pool agent's TTL; raise NotFoundError if expired or missing."""
+        clean_id = pool_agent_id.strip()
+        if not clean_id:
+            raise ValidationError("pool_agent_id cannot be empty")
+        now_mono = time.monotonic()
+        self._prune_expired_pool_agents(now_mono)
+
+        entry = self._pool_agents.get(clean_id)
+        if entry is None:
+            raise NotFoundError(f"Pool agent '{clean_id}' not found or expired")
+
+        agent, _expiry = entry
+        now_dt = datetime.now(UTC)
+        now_iso = now_dt.isoformat().replace("+00:00", "Z")
+        expires_iso = (
+            now_dt + timedelta(seconds=agent.ttl_seconds)
+        ).isoformat().replace("+00:00", "Z")
+
+        updated = agent.model_copy(
+            update={
+                "last_heartbeat_at": now_iso,
+                "expires_at": expires_iso,
+            }
+        )
+        self._pool_agents[clean_id] = (updated, now_mono + agent.ttl_seconds)
+        return updated
+
+    async def unregister_pool_agent(self, pool_agent_id: str) -> dict[str, Any]:
+        """Remove an available agent from the global discovery pool immediately."""
+        clean_id = pool_agent_id.strip()
+        if not clean_id:
+            raise ValidationError("pool_agent_id cannot be empty")
+        self._prune_expired_pool_agents()
+        removed = self._pool_agents.pop(clean_id, None) is not None
+        return {"unregistered": removed, "pool_agent_id": clean_id}
+
+    async def list_pool_agents(
+        self,
+        domain: str | None = None,
+        modality: str | None = None,
+    ) -> list[PoolAgent]:
+        """List active non-expired agents in the global discovery pool."""
+        self._prune_expired_pool_agents()
+        domain_filter = domain.strip().lower() if domain and domain.strip() else None
+        modality_filter = modality.strip().lower() if modality and modality.strip() else None
+
+        results: list[PoolAgent] = []
+        for agent, _expiry in self._pool_agents.values():
+            if domain_filter is not None:
+                agent_domains = set(agent.profile.domains) | {
+                    cap.strip().lower() for cap in agent.capabilities if cap.strip()
+                }
+                if domain_filter not in agent_domains:
+                    continue
+            if modality_filter is not None:
+                if modality_filter not in set(agent.profile.modalities):
+                    continue
+            results.append(agent)
+        return results
+
+    async def invite_pool_agent(
+        self,
+        project_ref: str,
+        payload: ProjectInvitationCreate,
+    ) -> ProjectInvitation:
+        """Invite an active pool agent into a project room."""
+        self._prune_expired_pool_agents()
+        project = await self.storage.resolve_project(project_ref)
+
+        entry = self._pool_agents.get(payload.pool_agent_id)
+        if entry is None:
+            raise NotFoundError(
+                f"Pool agent '{payload.pool_agent_id}' not found or expired"
+            )
+
+        invitation = ProjectInvitation(
+            id=generate_id("inv"),
+            project_id=project.id,
+            project_slug=project.slug,
+            pool_agent_id=payload.pool_agent_id,
+            room_name=payload.room_name,
+            message=payload.message,
+            status="pending",
+            created_at=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+        )
+        self._invitations[invitation.id] = invitation
+        return invitation
+
+    async def list_pool_invitations(self, pool_agent_id: str) -> list[ProjectInvitation]:
+        """List invitations addressed to a pool agent."""
+        self._prune_expired_pool_agents()
+        clean_id = pool_agent_id.strip()
+        if not clean_id:
+            raise ValidationError("pool_agent_id cannot be empty")
+        return [
+            inv for inv in self._invitations.values() if inv.pool_agent_id == clean_id
+        ]
+
+    async def accept_invitation(self, invitation_id: str) -> AgentSession:
+        """Accept a project invitation and register the pool agent into the target room."""
+        self._prune_expired_pool_agents()
+        clean_id = invitation_id.strip()
+        invitation = self._invitations.get(clean_id)
+        if invitation is None:
+            raise NotFoundError(f"Invitation '{clean_id}' not found")
+        if invitation.status == "declined":
+            raise ConflictError(f"Invitation '{clean_id}' has been declined")
+
+        entry = self._pool_agents.get(invitation.pool_agent_id)
+        if entry is None:
+            raise NotFoundError(
+                f"Pool agent '{invitation.pool_agent_id}' not found or expired"
+            )
+        pool_agent, _expiry = entry
+
+        self._invitations[clean_id] = invitation.model_copy(
+            update={"status": "accepted"}
+        )
+
+        rooms = [invitation.room_name] if invitation.room_name else ["general"]
+        return await self.register_session(
+            invitation.project_id,
+            SessionRegister(
+                name=pool_agent.name,
+                harness=pool_agent.harness,
+                harness_session_id=pool_agent.harness_session_id,
+                role=pool_agent.role,
+                capabilities=list(pool_agent.capabilities),
+                rooms=rooms,
+                profile=pool_agent.profile,
+                metadata={
+                    "pool_agent_id": pool_agent.id,
+                    "invitation_id": invitation.id,
+                },
+            ),
+        )
+
+    async def join_open_project(
+        self,
+        project_ref: str,
+        pool_agent_id: str,
+        room_name: str = "general",
+    ) -> AgentSession:
+        """Allow an active pool agent to auto-join an open project without an invitation."""
+        self._prune_expired_pool_agents()
+        project = await self.storage.resolve_project(project_ref)
+        if not project.is_open:
+            raise PermissionDeniedError(
+                "Project is not open for auto-join; an invitation is required"
+            )
+
+        clean_pool_id = pool_agent_id.strip()
+        entry = self._pool_agents.get(clean_pool_id)
+        if entry is None:
+            raise NotFoundError(f"Pool agent '{clean_pool_id}' not found or expired")
+        pool_agent, _expiry = entry
+
+        normalized_room = slugify(room_name) if room_name and room_name.strip() else "general"
+        return await self.register_session(
+            project.id,
+            SessionRegister(
+                name=pool_agent.name,
+                harness=pool_agent.harness,
+                harness_session_id=pool_agent.harness_session_id,
+                role=pool_agent.role,
+                capabilities=list(pool_agent.capabilities),
+                rooms=[normalized_room],
+                profile=pool_agent.profile,
+                metadata={
+                    "pool_agent_id": pool_agent.id,
+                    "joined_open": True,
+                },
+            ),
+        )

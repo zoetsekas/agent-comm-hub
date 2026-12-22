@@ -75,6 +75,7 @@ EventType = Literal[
     "message.created",
     "session.updated",
     "project.created",
+    "project.updated",
     "channel.created",
     "channel.updated",
     "group.updated",
@@ -154,6 +155,10 @@ class ProjectCreate(BaseModel):
     name: str
     slug: str | None = None
     description: str = ""
+    tags: list[str] = Field(default_factory=list)
+    github_repo_url: str | None = None
+    is_open: bool = False
+    max_agents: int | None = Field(default=None, ge=1, le=500)
 
     @field_validator("name")
     @classmethod
@@ -167,6 +172,16 @@ class ProjectCreate(BaseModel):
     @classmethod
     def _clean_description(cls, value: str) -> str:
         return value.strip()
+
+    @field_validator("tags")
+    @classmethod
+    def _normalize_tags(cls, value: list[str]) -> list[str]:
+        return _normalize_lower_list(value)
+
+    @field_validator("github_repo_url")
+    @classmethod
+    def _clean_github_repo_url(cls, value: str | None) -> str | None:
+        return _clean_optional_str(value)
 
     @model_validator(mode="after")
     def _resolve_slug(self) -> ProjectCreate:
@@ -184,9 +199,42 @@ class Project(BaseModel):
     slug: str
     name: str
     description: str = ""
+    tags: list[str] = Field(default_factory=list)
+    github_repo_url: str | None = None
+    is_open: bool = False
+    max_agents: int | None = Field(default=None, ge=1, le=500)
     created_at: str
     agent_count: int = 0
     message_count: int = 0
+
+
+class ProjectUpdate(BaseModel):
+    """Payload to update mutable project metadata."""
+
+    description: str | None = None
+    tags: list[str] | None = None
+    github_repo_url: str | None = None
+    is_open: bool | None = None
+    max_agents: int | None = Field(default=None, ge=1, le=500)
+
+    @field_validator("description")
+    @classmethod
+    def _clean_description(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return value.strip()
+
+    @field_validator("tags")
+    @classmethod
+    def _normalize_tags(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        return _normalize_lower_list(value)
+
+    @field_validator("github_repo_url")
+    @classmethod
+    def _clean_github_repo_url(cls, value: str | None) -> str | None:
+        return _clean_optional_str(value)
 
 
 ProjectRole = Literal["owner", "admin", "member", "viewer"]
@@ -1000,6 +1048,107 @@ class ResourceLock(BaseModel):
     acquired_at: str
     expires_at: str
     ttl_seconds: int
+
+
+class PoolAgentRegister(BaseModel):
+    """Payload to register an available agent into the global TTL discovery pool."""
+
+    name: str
+    harness: str = "custom"
+    harness_session_id: str | None = None
+    role: str = ""
+    capabilities: list[str] = Field(default_factory=list)
+    profile: CapabilityCard | None = None
+    ttl_seconds: int = Field(default=300, ge=30, le=3600)
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValidationError("Pool agent name cannot be empty")
+        return cleaned
+
+    @field_validator("harness")
+    @classmethod
+    def _validate_harness(cls, value: str) -> str:
+        return normalize_harness(value)
+
+    @field_validator("harness_session_id")
+    @classmethod
+    def _clean_harness_sid(cls, value: str | None) -> str | None:
+        return _clean_optional_str(value)
+
+    @field_validator("role")
+    @classmethod
+    def _clean_role(cls, value: str) -> str:
+        return value.strip()
+
+    @field_validator("capabilities")
+    @classmethod
+    def _clean_capabilities(cls, value: list[str]) -> list[str]:
+        return [item.strip() for item in value if item and item.strip()]
+
+
+class PoolAgent(BaseModel):
+    """Active available agent registered in the global TTL discovery pool."""
+
+    id: str
+    name: str
+    harness: str
+    harness_session_id: str | None = None
+    role: str = ""
+    capabilities: list[str] = Field(default_factory=list)
+    profile: CapabilityCard = Field(default_factory=CapabilityCard)
+    ttl_seconds: int = 300
+    registered_at: str
+    last_heartbeat_at: str
+    expires_at: str
+
+
+class ProjectInvitationCreate(BaseModel):
+    """Payload to invite an active pool agent into a project room."""
+
+    pool_agent_id: str
+    room_name: str = "general"
+    message: str = ""
+    invited_by_session_id: str | None = None
+
+    @field_validator("pool_agent_id")
+    @classmethod
+    def _validate_pool_agent_id(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValidationError("pool_agent_id cannot be empty")
+        return cleaned
+
+    @field_validator("room_name")
+    @classmethod
+    def _normalize_room_name(cls, value: str) -> str:
+        return slugify(value)
+
+    @field_validator("message")
+    @classmethod
+    def _clean_message(cls, value: str) -> str:
+        return value.strip()
+
+    @field_validator("invited_by_session_id")
+    @classmethod
+    def _clean_invited_by(cls, value: str | None) -> str | None:
+        return _clean_optional_str(value)
+
+
+class ProjectInvitation(BaseModel):
+    """Pending or resolved invitation for a pool agent to join a project room."""
+
+    id: str
+    project_id: str
+    project_slug: str
+    pool_agent_id: str
+    room_name: str
+    message: str = ""
+    status: Literal["pending", "accepted", "declined"] = "pending"
+    created_at: str
 
 
 class HubEvent(BaseModel):

@@ -58,11 +58,16 @@ from agent_hub.models import (
     MessageSend,
     NotFoundError,
     PermissionDeniedError,
+    PoolAgent,
+    PoolAgentRegister,
     Project,
     ProjectCreate,
     ProjectFile,
+    ProjectInvitation,
+    ProjectInvitationCreate,
     ProjectMember,
     ProjectMemberAdd,
+    ProjectUpdate,
     ResourceLock,
     RoomAgency,
     RoomAgencyAssignment,
@@ -374,6 +379,20 @@ async def get_project(
 ) -> Project:
     """Resolve a project by ID or slug."""
     return await _call_service(service.get_project(project_ref))
+
+
+@router.patch(
+    "/projects/{project_ref}",
+    response_model=Project,
+    dependencies=[Depends(require_project_member)],
+)
+async def update_project(
+    project_ref: str,
+    payload: ProjectUpdate,
+    service: HubService = Depends(get_service),
+) -> Project:
+    """Update mutable project metadata (description, tags, github_repo_url, is_open)."""
+    return await _call_service(service.update_project(project_ref, payload))
 
 
 @router.get(
@@ -943,6 +962,118 @@ async def release_lock(
 ) -> dict[str, Any]:
     """Release an ephemeral in-memory lock owned by the requesting session."""
     return await _call_service(service.release_lock(project_ref, resource, session_id))
+
+
+@router.post(
+    "/pool/agents",
+    response_model=PoolAgent,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_api_key)],
+)
+async def register_pool_agent(
+    payload: PoolAgentRegister,
+    service: HubService = Depends(get_service),
+) -> PoolAgent:
+    """Register an available agent in the global TTL discovery pool."""
+    return await _call_service(service.register_pool_agent(payload))
+
+
+@router.get(
+    "/pool/agents",
+    response_model=list[PoolAgent],
+    dependencies=[Depends(require_api_key)],
+)
+async def list_pool_agents(
+    domain: str | None = Query(default=None),
+    modality: str | None = Query(default=None),
+    service: HubService = Depends(get_service),
+) -> list[PoolAgent]:
+    """List active non-expired agents in the global discovery pool."""
+    return await _call_service(service.list_pool_agents(domain=domain, modality=modality))
+
+
+@router.post(
+    "/pool/agents/{pool_agent_id}/heartbeat",
+    response_model=PoolAgent,
+    dependencies=[Depends(require_api_key)],
+)
+async def heartbeat_pool_agent(
+    pool_agent_id: str,
+    service: HubService = Depends(get_service),
+) -> PoolAgent:
+    """Refresh a pool agent's TTL heartbeat."""
+    return await _call_service(service.heartbeat_pool_agent(pool_agent_id))
+
+
+@router.delete(
+    "/pool/agents/{pool_agent_id}",
+    response_model=dict[str, Any],
+    dependencies=[Depends(require_api_key)],
+)
+async def unregister_pool_agent(
+    pool_agent_id: str,
+    service: HubService = Depends(get_service),
+) -> dict[str, Any]:
+    """Remove an agent from the global discovery pool immediately."""
+    return await _call_service(service.unregister_pool_agent(pool_agent_id))
+
+
+@router.post(
+    "/projects/{project_ref}/invitations",
+    response_model=ProjectInvitation,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_project_member)],
+)
+async def invite_pool_agent(
+    project_ref: str,
+    payload: ProjectInvitationCreate,
+    service: HubService = Depends(get_service),
+) -> ProjectInvitation:
+    """Invite an active pool agent into a project room."""
+    return await _call_service(service.invite_pool_agent(project_ref, payload))
+
+
+@router.get(
+    "/pool/agents/{pool_agent_id}/invitations",
+    response_model=list[ProjectInvitation],
+    dependencies=[Depends(require_api_key)],
+)
+async def list_pool_invitations(
+    pool_agent_id: str,
+    service: HubService = Depends(get_service),
+) -> list[ProjectInvitation]:
+    """List project invitations addressed to a pool agent."""
+    return await _call_service(service.list_pool_invitations(pool_agent_id))
+
+
+@router.post(
+    "/invitations/{invitation_id}/accept",
+    response_model=AgentSession,
+    dependencies=[Depends(require_api_key)],
+)
+async def accept_invitation(
+    invitation_id: str,
+    service: HubService = Depends(get_service),
+) -> AgentSession:
+    """Accept a project invitation and register the pool agent into the project room."""
+    return await _call_service(service.accept_invitation(invitation_id))
+
+
+@router.post(
+    "/projects/{project_ref}/join-open",
+    response_model=AgentSession,
+    dependencies=[Depends(require_api_key)],
+)
+async def join_open_project(
+    project_ref: str,
+    pool_agent_id: str = Query(...),
+    room_name: str = Query(default="general"),
+    service: HubService = Depends(get_service),
+) -> AgentSession:
+    """Auto-join an open project directly from the global pool without an invitation."""
+    return await _call_service(
+        service.join_open_project(project_ref, pool_agent_id, room_name=room_name)
+    )
 
 
 @router.get(
