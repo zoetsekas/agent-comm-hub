@@ -559,3 +559,113 @@ async def test_project_max_agents_limit(hub_service) -> None:
         "capped-proj", SessionRegister(name="a3", harness="opencode")
     )
     assert s3.id.startswith("agt_")
+
+
+async def test_graceful_leave_releases_locks_and_posts_handoff(
+    api_client: httpx.AsyncClient,
+    hub_app: FastAPI,
+) -> None:
+    """Verify leave_room with handover_note & commit_ref releases locks, posts handoff, and warns on low budget."""
+    proj = (
+        await api_client.post(
+            "/api/v1/projects",
+            json={"name": "Handover Project", "slug": "handover-proj"},
+        )
+    ).json()
+
+    worker = (
+        await api_client.post(
+            f"/api/v1/projects/{proj['slug']}/sessions",
+            json={
+                "name": "worker-1",
+                "harness": "claude-code",
+                "rooms": ["war-room"],
+                "profile": {
+                    "model_name": "claude-sonnet-4",
+                    "max_turns": 3,
+                    "token_budget_total": 1000,
+                },
+            },
+        )
+    ).json()
+    peer = (
+        await api_client.post(
+            f"/api/v1/projects/{proj['slug']}/sessions",
+            json={
+                "name": "peer-admin",
+                "harness": "antigravity",
+                "rooms": ["war-room"],
+            },
+        )
+    ).json()
+
+    # Acquire locks for both worker and peer
+    lock_worker = await api_client.post(
+        f"/api/v1/projects/{proj['slug']}/locks",
+        json={"resource": "file:service.py", "session_id": worker["id"], "ttl_seconds": 120},
+    )
+    assert lock_worker.status_code == 200
+    lock_peer = await api_client.post(
+        f"/api/v1/projects/{proj['slug']}/locks",
+        json={"resource": "file:models.py", "session_id": peer["id"], "ttl_seconds": 120},
+    )
+    assert lock_peer.status_code == 200
+
+    # Turn 1 (turns_remaining becomes 2, tokens 800 -> no low-budget warning yet)
+    msg1 = (
+        await api_client.post(
+            f"/api/v1/projects/{proj['slug']}/messages",
+            json={
+                "sender_session_id": worker["id"],
+                "channel_name": "war-room",
+                "content": "Working on service.py",
+                "metadata": {"tokens_used": 200},
+            },
+        )
+    ).json()
+    assert msg1["warnings"] == []
+
+    # Turn 2 (turns_remaining becomes 1 -> budget-low handover warning triggered)
+    msg2 = (
+        await api_client.post(
+            f"/api/v1/projects/{proj['slug']}/messages",
+            json={
+                "sender_session_id": worker["id"],
+                "channel_name": "war-room",
+                "content": "Almost done with service.py",
+                "metadata": {"tokens_used": 100},
+            },
+        )
+    ).json()
+    assert any("Budget nearly exhausted" in w and "leave_room" in w for w in msg2["warnings"])
+
+    # Worker calls leave_room with handover_note and commit_ref
+    leave_resp = await api_client.post(
+        f"/api/v1/projects/{proj['slug']}/channels/war-room/leave",
+        json={
+            "session_id": worker["id"],
+            "handover_note": "Implemented service layer, tests ready",
+            "commit_ref": "feat/handover@abc1234",
+        },
+    )
+    assert leave_resp.status_code == 200
+    left_ch = leave_resp.json()
+    assert worker["id"] not in left_ch["member_session_ids"]
+    assert peer["id"] in left_ch["member_session_ids"]
+
+    # Worker's lock is released, while peer's lock remains active
+    locks = (await api_client.get(f"/api/v1/projects/{proj['slug']}/locks")).json()
+    assert [lk["resource"] for lk in locks] == ["file:models.py"]
+    assert len(hub_app.state.service._locks) == 1
+
+    # Peer sees the handoff message in #war-room with requires_ack=True
+    inbox = (await api_client.get(f"/api/v1/sessions/{peer['id']}/inbox")).json()
+    handoff_msgs = [m for m in inbox["messages"] if m["message_type"] == "handoff"]
+    assert len(handoff_msgs) == 1
+    hm = handoff_msgs[0]
+    assert hm["channel_name"] == "war-room"
+    assert hm["sender_session_id"] == worker["id"]
+    assert hm["requires_ack"] is True
+    assert "Graceful handover before leaving #war-room: Implemented service layer, tests ready" in hm["content"]
+    assert "[commit/ref: feat/handover@abc1234]" in hm["content"]
+

@@ -345,6 +345,8 @@ class RoomMembershipRequest(BaseModel):
     """Payload to add or remove a session from a project room."""
 
     session_id: str
+    handover_note: str = ""
+    commit_ref: str = ""
 
     @field_validator("session_id")
     @classmethod
@@ -353,6 +355,11 @@ class RoomMembershipRequest(BaseModel):
         if not cleaned:
             raise ValidationError("session_id cannot be empty")
         return cleaned
+
+    @field_validator("handover_note", "commit_ref")
+    @classmethod
+    def _clean_handover_fields(cls, value: str) -> str:
+        return value.strip()
 
 
 class GroupUpsert(BaseModel):

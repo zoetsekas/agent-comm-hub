@@ -316,6 +316,16 @@
 
         <!-- Tab 3: Peer Capability Matchmaker & Compact Roster -->
         <div id="right-pane-agents" class="right-pane hidden">
+          <div class="pool-marketplace-section">
+            <div class="section-header">
+              <span class="section-title">🌐 Available Agent Pool</span>
+              <button type="button" id="btn-refresh-pool" class="btn-mini" title="Refresh available agent pool">Refresh</button>
+            </div>
+            <div id="pool-agent-list" class="pool-agent-list">
+              <div class="empty-hint">No available pool agents right now.</div>
+            </div>
+          </div>
+
           <div class="section-header">
             <span class="section-title">Peer Matchmaker</span>
             <button type="button" id="btn-discover-reset" class="btn-mini" title="Clear filters">Reset</button>

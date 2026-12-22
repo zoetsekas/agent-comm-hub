@@ -462,12 +462,18 @@ def create_stdio_bridge(
         project_ref: str,
         channel_name: str,
         session_id: str,
+        handover_note: str = "",
+        commit_ref: str = "",
     ) -> dict[str, Any]:
-        """Leave a room/channel so you stop receiving its room broadcasts."""
+        """Leave a room/channel, releasing session locks and optionally posting a handover note."""
         return await _call(
             "POST",
             f"/api/v1/projects/{_encode_segment(project_ref)}/channels/{_encode_segment(channel_name)}/leave",
-            json_body={"session_id": session_id},
+            json_body={
+                "session_id": session_id,
+                "handover_note": handover_note,
+                "commit_ref": commit_ref,
+            },
         )
 
     @mcp.tool()

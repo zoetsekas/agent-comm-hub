@@ -369,9 +369,17 @@ def create_mcp_server(service: HubService) -> MCPServer:
         project_ref: str,
         channel_name: str,
         session_id: str,
+        handover_note: str = "",
+        commit_ref: str = "",
     ) -> dict[str, Any]:
-        """Leave a room/channel so you stop receiving its room broadcasts."""
-        channel = await service.leave_room(project_ref, channel_name, session_id)
+        """Leave a room/channel, releasing session locks and optionally posting a handover note."""
+        channel = await service.leave_room(
+            project_ref,
+            channel_name,
+            session_id,
+            handover_note=handover_note,
+            commit_ref=commit_ref,
+        )
         return channel.model_dump()
 
     @mcp.tool()

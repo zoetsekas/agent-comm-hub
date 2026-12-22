@@ -116,6 +116,8 @@ const state = {
   stagedFiles: [],
   composerTargetAgentIds: new Set(),
   rightTab: "blackboard", // 'blackboard' | 'files' | 'agents'
+  activeChannel: null,
+  poolAgents: [],
   discoveryResult: null,
   agencyModalSessionId: null,
   messages: [],
@@ -204,6 +206,8 @@ function cacheElements() {
     "right-pane-blackboard",
     "right-pane-files",
     "right-pane-agents",
+    "btn-refresh-pool",
+    "pool-agent-list",
     "discover-form",
     "discover-modality",
     "discover-domain",
@@ -608,10 +612,12 @@ async function loadProjects(preferredRef = null) {
       state.files = [];
       state.stagedFiles = [];
       state.discoveryResult = null;
+      state.activeChannel = null;
       state.composerTargetAgentIds = new Set();
       clearMessages();
       renderAllLists();
       renderStagedFiles();
+      loadPoolAgents().catch(() => {});
       return;
     }
 
@@ -639,6 +645,7 @@ async function selectProject(projectRef) {
 
   renderProjectMeta();
   state.stream = { mode: "all", value: null };
+  state.activeChannel = null;
   state.stagedFiles = [];
   state.agencies = [];
   state.discoveryResult = null;
@@ -655,6 +662,7 @@ async function selectProject(projectRef) {
     loadGroups(),
     loadArtifacts(),
     loadFiles(),
+    loadPoolAgents(),
   ]);
   await loadMessages();
   renderAllLists();
@@ -1506,9 +1514,106 @@ function setRightTab(tab) {
   el["right-pane-files"].classList.toggle("hidden", state.rightTab !== "files");
   el["right-pane-agents"].classList.toggle("hidden", state.rightTab !== "agents");
 
-  if (state.rightTab === "agents" && state.activeProject) {
-    runAgentDiscovery().catch(() => {});
+  if (state.rightTab === "agents") {
+    loadPoolAgents().catch(() => {});
+    if (state.activeProject) {
+      runAgentDiscovery().catch(() => {});
+    }
   }
+}
+
+/* ---------- Discovery Marketplace (Available Pool) ---------- */
+
+function formatPoolTtlBadge(expiresAt, ttlSeconds) {
+  if (expiresAt) {
+    const msLeft = new Date(expiresAt).getTime() - Date.now();
+    if (Number.isFinite(msLeft)) {
+      const secLeft = Math.max(0, Math.round(msLeft / 1000));
+      if (secLeft >= 60) {
+        return `TTL ${Math.ceil(secLeft / 60)}m`;
+      }
+      return `TTL ${secLeft}s`;
+    }
+  }
+  return ttlSeconds ? `TTL ${ttlSeconds}s` : "TTL active";
+}
+
+function renderPoolCapabilityPillsHtml(agent) {
+  const profile = agent?.profile || {};
+  const pills = [];
+
+  const modalities = Array.isArray(profile.modalities) ? profile.modalities : [];
+  for (const mod of modalities.slice(0, 3)) {
+    pills.push(`<span class="cap-pill cap-pill-modality" title="Modality">${escapeHtml(mod)}</span>`);
+  }
+
+  const domains =
+    Array.isArray(profile.domains) && profile.domains.length > 0
+      ? profile.domains
+      : Array.isArray(agent?.capabilities)
+        ? agent.capabilities
+        : [];
+  for (const dom of domains.slice(0, 4)) {
+    pills.push(`<span class="cap-pill cap-pill-skill" title="Domain">${escapeHtml(dom)}</span>`);
+  }
+  if (domains.length > 4) {
+    pills.push(
+      `<span class="cap-pill cap-pill-skill" title="${escapeHtml(domains.slice(4).join(", "))}">+${domains.length - 4}</span>`
+    );
+  }
+
+  if (profile.cost_tier) {
+    pills.push(
+      `<span class="cap-pill cap-pill-ctx" title="Cost tier">${escapeHtml(profile.cost_tier)}</span>`
+    );
+  }
+
+  return pills.length > 0 ? `<div class="session-caps">${pills.join("")}</div>` : "";
+}
+
+async function loadPoolAgents() {
+  try {
+    const agents = await apiFetch("/api/v1/pool/agents");
+    state.poolAgents = Array.isArray(agents) ? agents : [];
+    renderPoolAgents();
+  } catch (err) {
+    el["pool-agent-list"].innerHTML = `<div class="empty-hint">Pool unavailable: ${escapeHtml(err.message)}</div>`;
+  }
+}
+
+function renderPoolAgents() {
+  const list = el["pool-agent-list"];
+  if (!Array.isArray(state.poolAgents) || state.poolAgents.length === 0) {
+    list.innerHTML = '<div class="empty-hint">No available pool agents right now.</div>';
+    return;
+  }
+
+  list.innerHTML = state.poolAgents
+    .map((agent) => {
+      const ttlLabel = formatPoolTtlBadge(agent.expires_at, agent.ttl_seconds);
+      const roleLine = agent.role ? `<div class="session-role">${escapeHtml(agent.role)}</div>` : "";
+      const capsHtml = renderPoolCapabilityPillsHtml(agent);
+      const targetRoom = state.activeChannel || "general";
+
+      return `
+        <div class="pool-agent-card" data-pool-agent-id="${escapeHtml(agent.id)}">
+          <div class="discover-card-top">
+            <div class="session-name-wrap">
+              <span class="status-dot status-online"></span>
+              <span class="session-name">${escapeHtml(agent.name)}</span>
+              <span class="harness-badge ${harnessClass(agent.harness)}">${escapeHtml(agent.harness)}</span>
+            </div>
+            <span class="pool-ttl-badge" title="Expires at ${escapeHtml(agent.expires_at || "")}">${escapeHtml(ttlLabel)}</span>
+          </div>
+          ${roleLine}
+          ${capsHtml}
+          <div class="discover-card-actions">
+            <button type="button" class="btn-mini" data-invite-pool-agent="${escapeHtml(agent.id)}" title="Invite to #${escapeHtml(targetRoom)}">📨 Invite to Room</button>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
 }
 
 /* ---------- V3 Peer Capability Matchmaker ---------- */
@@ -2478,6 +2583,7 @@ function bindEvents() {
   // Stream selection: All Traffic & Channels (Rooms)
   el["nav-all-traffic"].addEventListener("click", async () => {
     state.stream = { mode: "all", value: null };
+    state.activeChannel = null;
     renderChannels();
     renderGroups();
     renderSessions();
@@ -2491,6 +2597,7 @@ function bindEvents() {
     if (!btn) return;
     const chName = btn.getAttribute("data-channel");
     state.stream = { mode: "channel", value: chName };
+    state.activeChannel = chName;
     if (el["composer-routing-mode"].value === "targeted_agents" && !el["composer-room"].value) {
       el["composer-routing-mode"].value = "room_broadcast";
     }
@@ -2569,6 +2676,7 @@ function bindEvents() {
     const grp = state.groups.find((g) => g.name === grpName);
 
     state.stream = { mode: "group", value: grpName };
+    state.activeChannel = null;
     el["composer-routing-mode"].value = "fanout_group";
     renderChannels();
     renderGroups();
@@ -2602,6 +2710,7 @@ function bindEvents() {
     if (!card) return;
     const sessionId = card.getAttribute("data-session-dm");
     state.stream = { mode: "dm", value: sessionId };
+    state.activeChannel = null;
     state.composerTargetAgentIds = new Set([sessionId]);
     el["composer-routing-mode"].value = "targeted_agents";
     renderChannels();
@@ -2785,7 +2894,42 @@ function bindEvents() {
     showToast(`Staged ${file.filename} in composer`, "success");
   });
 
-  // Right Rail Matchmaker Tab (V3)
+  // Right Rail Marketplace Pool & Matchmaker Tab (V3)
+  el["btn-refresh-pool"].addEventListener("click", () => {
+    loadPoolAgents();
+  });
+  el["pool-agent-list"].addEventListener("click", async (e) => {
+    const inviteBtn = e.target.closest("[data-invite-pool-agent]");
+    if (!inviteBtn) return;
+    if (!state.activeProject) {
+      showToast("Select or create a project first", "error");
+      return;
+    }
+    const poolAgentId = inviteBtn.getAttribute("data-invite-pool-agent");
+    const agent = state.poolAgents.find((a) => a.id === poolAgentId);
+    const projectRef = state.activeProject.id;
+    const roomName = state.activeChannel || "general";
+
+    inviteBtn.disabled = true;
+    try {
+      await apiFetch(
+        `/api/v1/projects/${encodeURIComponent(projectRef)}/invitations`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            pool_agent_id: poolAgentId,
+            room_name: roomName,
+            message: "Invited via Mission Control Marketplace",
+          }),
+        }
+      );
+      showToast(`Invited ${agent?.name || poolAgentId} to #${roomName}`, "success");
+    } catch (err) {
+      showToast(`Invitation failed: ${err.message}`, "error");
+    } finally {
+      inviteBtn.disabled = false;
+    }
+  });
   el["discover-form"].addEventListener("submit", (e) => {
     e.preventDefault();
     runAgentDiscovery();
@@ -2968,6 +3112,7 @@ function bindEvents() {
       el["modal-channel"].close();
       await loadChannels();
       state.stream = { mode: "channel", value: ch.name };
+      state.activeChannel = ch.name;
       renderChannels();
       renderGroups();
       renderComposerTargets();

@@ -683,7 +683,13 @@ async def leave_room(
 ) -> Channel:
     """Remove an agent session from a project room/channel."""
     return await _call_service(
-        service.leave_room(project_ref, channel_name, payload.session_id)
+        service.leave_room(
+            project_ref,
+            channel_name,
+            payload.session_id,
+            handover_note=payload.handover_note,
+            commit_ref=payload.commit_ref,
+        )
     )
 
 

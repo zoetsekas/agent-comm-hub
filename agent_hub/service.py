@@ -173,8 +173,40 @@ class HubService:
         project_ref: str,
         channel_name: str,
         session_id: str,
+        handover_note: str = "",
+        commit_ref: str = "",
     ) -> Channel:
-        """Remove an agent session from a project room and publish ``channel.updated``."""
+        """Release session locks, optionally post a handover message, and remove the session from a room."""
+        project = await self.storage.resolve_project(project_ref)
+        clean_note = handover_note.strip()
+        clean_ref = commit_ref.strip()
+        normalized_channel = slugify(channel_name)
+
+        self._prune_expired_locks()
+        keys_to_release = [
+            key
+            for key, (lock, _expiry) in self._locks.items()
+            if key[0] == project.id and lock.owner_session_id == session_id
+        ]
+        for key in keys_to_release:
+            del self._locks[key]
+
+        if clean_note or clean_ref:
+            content = (
+                f"Graceful handover before leaving #{normalized_channel}: {clean_note}"
+                + (f" [commit/ref: {clean_ref}]" if clean_ref else "")
+            )
+            await self.send_message(
+                project_ref,
+                MessageSend(
+                    sender_session_id=session_id,
+                    channel_name=normalized_channel,
+                    message_type="handoff",
+                    requires_ack=True,
+                    content=content,
+                ),
+            )
+
         channel = await self.storage.leave_room(project_ref, channel_name, session_id)
         self.broker.publish(
             HubEvent(
@@ -366,6 +398,22 @@ class HubService:
         message, unread_count, created_channel = await self.storage.send_message(
             project_ref, payload
         )
+        if payload.sender_session_id is not None:
+            sender_session = await self.storage.get_session(payload.sender_session_id)
+            profile = sender_session.profile
+            low_turns = profile.turns_remaining == 1
+            low_tokens = (
+                profile.token_budget_remaining is not None
+                and bool(profile.token_budget_total)
+                and profile.token_budget_remaining <= profile.token_budget_total * 0.15
+            )
+            if low_turns or low_tokens:
+                budget_warning = (
+                    "Budget nearly exhausted: commit work, upload artifacts, "
+                    "and call leave_room(handover_note=...) to hand over to project admin."
+                )
+                if budget_warning not in message.warnings:
+                    message.warnings.append(budget_warning)
         if created_channel is not None:
             self.broker.publish(
                 HubEvent(
