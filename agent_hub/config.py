@@ -26,6 +26,9 @@ class HubSettings(BaseSettings):
     log_level: str = "INFO"
     default_wait_timeout: float = 30.0
     max_wait_timeout: float = 120.0
+    otel_enabled: bool = False
+    otel_service_name: str = "agent-comm-hub"
+    otel_exporter_otlp_endpoint: str | None = None
 
     def ensure_db_dir(self) -> Path:
         """Ensure parent directory for SQLite database exists."""

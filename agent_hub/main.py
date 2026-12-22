@@ -159,6 +159,9 @@ def create_app(settings: HubSettings | None = None) -> FastAPI:
                 return FileResponse(index_path)
             return JSONResponse({"status": "ok", "version": __version__})
 
+    from agent_hub.telemetry import configure_telemetry
+
+    configure_telemetry(app, resolved_settings)
     return app
 
 

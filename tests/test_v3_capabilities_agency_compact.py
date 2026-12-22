@@ -1417,3 +1417,13 @@ async def test_v3_ephemeral_in_memory_locks_mcp_and_stdio(
         await bridge.call_tool("list_locks", {"project_ref": b_proj["slug"]})
     )
     assert b_listed_after == []
+
+
+async def test_v3_optional_opentelemetry_disabled_by_default(hub_app, hub_settings) -> None:
+    """OpenTelemetry is disabled by default and trace_span acts as a zero-cost no-op."""
+    from agent_hub.telemetry import configure_telemetry, trace_span
+
+    assert hub_settings.otel_enabled is False
+    assert configure_telemetry(hub_app, hub_settings) is False
+    with trace_span("hub.test_span", project="demo", count=1):
+        pass
