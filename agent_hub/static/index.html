@@ -526,6 +526,21 @@
             </div>
           </section>
         </div>
+
+        <!-- Panel 3: Security Audit Log -->
+        <section class="rbac-panel rbac-audit-panel">
+          <div class="rbac-panel-head">
+            <div>
+              <h3>🛡️ Security Audit Log</h3>
+              <p class="hint-text">Append-only trail of membership changes, agency updates, and lock acquisitions.</p>
+            </div>
+            <button type="button" id="btn-refresh-audit" class="btn-mini">↻ Refresh</button>
+          </div>
+          <div id="rbac-audit-status" class="hint-text"></div>
+          <div id="rbac-audit-list" class="rbac-list">
+            <div class="empty-hint">Select a project to view security audit events.</div>
+          </div>
+        </section>
       </div>
     </section>
   </div>
@@ -587,6 +602,10 @@
         <label class="field">
           <span>Topic</span>
           <input type="text" id="new-channel-topic" class="text-input" placeholder="API contract & schema handoffs" />
+        </label>
+        <label class="toggle-chip">
+          <input type="checkbox" id="new-channel-e2ee" />
+          <span>🔒 Enable client-side E2EE room badge</span>
         </label>
       </div>
       <div class="modal-footer">

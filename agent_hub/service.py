@@ -20,6 +20,7 @@ from agent_hub.models import (
     AgentSession,
     Artifact,
     ArtifactUpsert,
+    AuditEvent,
     CapabilityCard,
     Channel,
     ChannelCreate,
@@ -60,6 +61,7 @@ from agent_hub.models import (
     generate_id,
     slugify,
 )
+from agent_hub.postgres_storage import PostgresStorage
 from agent_hub.storage import HubStorage
 
 logger = logging.getLogger(__name__)
@@ -70,10 +72,18 @@ class HubService:
 
     def __init__(self, settings: HubSettings) -> None:
         self.settings = settings
-        self.storage = HubStorage(
-            settings.db_path,
-            files_dir=settings.files_dir,
-            max_file_size_bytes=settings.max_file_size_bytes,
+        self.storage: HubStorage | PostgresStorage = (
+            PostgresStorage(
+                settings.database_url,
+                files_dir=settings.files_dir,
+                max_file_size_bytes=settings.max_file_size_bytes,
+            )
+            if settings.database_url
+            else HubStorage(
+                settings.db_path,
+                files_dir=settings.files_dir,
+                max_file_size_bytes=settings.max_file_size_bytes,
+            )
         )
         self.broker: EventBroker = (
             RedisEventBroker(settings.redis_url)
@@ -85,8 +95,9 @@ class HubService:
         self._invitations: dict[str, ProjectInvitation] = {}
 
     async def startup(self) -> None:
-        """Prepare storage directories and initialize the SQLite database."""
-        self.settings.ensure_db_dir()
+        """Prepare storage directories and initialize the database backend."""
+        if isinstance(self.storage, HubStorage):
+            self.settings.ensure_db_dir()
         self.settings.ensure_files_dir()
         await self.storage.initialize()
         if isinstance(self.broker, RedisEventBroker):
@@ -613,9 +624,18 @@ class HubService:
         channel_name: str,
         payload: RoomAgencyAssignment,
         announce: bool = True,
+        actor_user_id: str | None = None,
     ) -> RoomAgency:
         """Assign an agent session's room agency role, publish event, and optionally announce."""
         agency = await self.storage.assign_room_agency(project_ref, channel_name, payload)
+        await self.record_audit_event(
+            project_id=agency.project_id,
+            actor_user_id=actor_user_id,
+            actor_session_id=payload.session_id,
+            action="agency.updated",
+            target=f"#{agency.channel_name}:{agency.session_id}",
+            detail=f"role={agency.agency_role}; assigned_by={agency.assigned_by_name}",
+        )
         self.broker.publish(
             HubEvent(
                 event_type="agency.updated",
@@ -704,6 +724,7 @@ class HubService:
         self,
         project_ref: str,
         payload: LockAcquireRequest,
+        actor_user_id: str | None = None,
     ) -> ResourceLock:
         """Acquire or refresh an ephemeral in-memory TTL lock on a project resource."""
         project = await self.storage.resolve_project(project_ref)
@@ -737,6 +758,14 @@ class HubService:
             ttl_seconds=payload.ttl_seconds,
         )
         self._locks[key] = (lock, now_mono + payload.ttl_seconds)
+        await self.record_audit_event(
+            project_id=project.id,
+            actor_user_id=actor_user_id,
+            actor_session_id=session.id,
+            action="lock.acquired",
+            target=payload.resource,
+            detail=f"owner={session.name}; ttl={payload.ttl_seconds}s",
+        )
         return lock
 
     async def release_lock(
@@ -798,11 +827,20 @@ class HubService:
         expires_days: int | None = None,
     ) -> UserTokenCreated:
         """Create a personal access token (PAT) for a user."""
-        return await self.storage.create_user_token(
+        created = await self.storage.create_user_token(
             user_id=user_id,
             name=name,
             expires_days=expires_days,
         )
+        await self.record_audit_event(
+            project_id=None,
+            actor_user_id=user_id,
+            actor_session_id=None,
+            action="token.created",
+            target=created.token.id,
+            detail=f"name={created.token.name}; prefix={created.token.prefix}",
+        )
+        return created
 
     async def authenticate_pat(self, plaintext_token: str) -> User | None:
         """Authenticate a personal access token."""
@@ -814,16 +852,63 @@ class HubService:
 
     async def revoke_user_token(self, user_id: str, token_id: str) -> bool:
         """Revoke a personal access token owned by a user."""
-        return await self.storage.revoke_user_token(user_id, token_id)
+        revoked = await self.storage.revoke_user_token(user_id, token_id)
+        if revoked:
+            await self.record_audit_event(
+                project_id=None,
+                actor_user_id=user_id,
+                actor_session_id=None,
+                action="token.revoked",
+                target=token_id.strip(),
+                detail="revoked",
+            )
+        return revoked
 
     async def add_project_member(
         self,
         project_ref: str,
         email: str,
         role: str = "member",
+        actor_user_id: str | None = None,
     ) -> ProjectMember:
         """Add or update a user's membership in a project."""
-        return await self.storage.add_project_member(project_ref, email, role=role)
+        member = await self.storage.add_project_member(project_ref, email, role=role)
+        await self.record_audit_event(
+            project_id=member.project_id,
+            actor_user_id=actor_user_id,
+            actor_session_id=None,
+            action="member.added",
+            target=member.email,
+            detail=f"role={member.role}; user_id={member.user_id}",
+        )
+        return member
+
+    async def record_audit_event(
+        self,
+        project_id: str | None,
+        actor_user_id: str | None,
+        actor_session_id: str | None,
+        action: str,
+        target: str = "",
+        detail: str = "",
+    ) -> AuditEvent:
+        """Record an append-only security audit event."""
+        return await self.storage.record_audit_event(
+            project_id=project_id,
+            actor_user_id=actor_user_id,
+            actor_session_id=actor_session_id,
+            action=action,
+            target=target,
+            detail=detail,
+        )
+
+    async def list_audit_events(
+        self,
+        project_ref: str,
+        limit: int = 100,
+    ) -> list[AuditEvent]:
+        """List append-only security audit events for a project."""
+        return await self.storage.list_audit_events(project_ref, limit=limit)
 
     async def list_project_members(self, project_ref: str) -> list[ProjectMember]:
         """List members of a project."""

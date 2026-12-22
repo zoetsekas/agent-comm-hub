@@ -312,11 +312,25 @@ class ProjectMember(BaseModel):
     added_at: str
 
 
+class AuditEvent(BaseModel):
+    """Append-only security audit event record."""
+
+    id: str
+    project_id: str | None = None
+    actor_user_id: str | None = None
+    actor_session_id: str | None = None
+    action: str
+    target: str = ""
+    detail: str = ""
+    created_at: str
+
+
 class ChannelCreate(BaseModel):
     """Payload to create a topic channel inside a project."""
 
     name: str
     topic: str = ""
+    e2ee_enabled: bool = False
 
     @field_validator("name")
     @classmethod
@@ -336,6 +350,7 @@ class Channel(BaseModel):
     project_id: str
     name: str
     topic: str = ""
+    e2ee_enabled: bool = False
     member_session_ids: list[str] = Field(default_factory=list)
     member_count: int = 0
     created_at: str
@@ -847,6 +862,8 @@ class MessageSend(BaseModel):
     content: str
     reply_to_id: str | None = None
     requires_ack: bool = False
+    encrypted: bool = False
+    encryption_alg: str | None = None
     acks: list[MessageAck] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)
@@ -864,6 +881,7 @@ class MessageSend(BaseModel):
         "sender_harness_session_id",
         "recipient_session_id",
         "reply_to_id",
+        "encryption_alg",
         "created_at",
     )
     @classmethod
@@ -941,6 +959,8 @@ class Message(BaseModel):
     content: str
     reply_to_id: str | None = None
     requires_ack: bool = False
+    encrypted: bool = False
+    encryption_alg: str | None = None
     acks: list[MessageAck] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)

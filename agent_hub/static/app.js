@@ -123,6 +123,7 @@ const state = {
   poolAgents: [],
   projectMembers: [],
   userTokens: [],
+  auditEvents: [],
   discoveryResult: null,
   agencyModalSessionId: null,
   messages: [],
@@ -175,6 +176,9 @@ function cacheElements() {
     "btn-dismiss-created-pat",
     "rbac-tokens-status",
     "rbac-tokens-list",
+    "btn-refresh-audit",
+    "rbac-audit-status",
+    "rbac-audit-list",
     "left-rail",
     "right-rail",
     "btn-toggle-left",
@@ -281,6 +285,7 @@ function cacheElements() {
     "form-new-channel",
     "new-channel-name",
     "new-channel-topic",
+    "new-channel-e2ee",
     "modal-group",
     "form-group",
     "modal-group-title",
@@ -963,10 +968,14 @@ function renderChannels() {
     .map((ch) => {
       const active = state.stream.mode === "channel" && state.stream.value === ch.name;
       const memberCount = ch.member_count ?? (ch.member_session_ids ? ch.member_session_ids.length : 0);
+      const e2eeBadge = ch.e2ee_enabled
+        ? '<span class="e2ee-badge" title="Client-side E2EE room">🔒 E2EE</span>'
+        : "";
       return `
         <button class="nav-item ${active ? "active" : ""}" data-channel="${escapeHtml(ch.name)}" title="${escapeHtml(ch.topic || ch.name)}">
           <span class="nav-icon">#</span>
           <span class="nav-label">${escapeHtml(ch.name)}</span>
+          ${e2eeBadge}
           <span class="nav-badge" title="${memberCount} room member(s)">${escapeHtml(memberCount)}</span>
         </button>
       `;
@@ -1427,6 +1436,9 @@ function renderMessageCardHtml(m, sessions) {
     : "";
 
   const ackBadge = m.requires_ack ? '<span class="ack-badge">ACK REQUIRED</span>' : "";
+  const e2eeBadge = m.encrypted
+    ? `<span class="e2ee-badge" title="${escapeHtml(m.encryption_alg ? `Encrypted (${m.encryption_alg})` : "Client-side E2EE")}">🔒 E2EE</span>`
+    : "";
   const replyLink = m.reply_to_id
     ? `<button type="button" class="reply-ref-btn" data-jump-msg="${escapeHtml(m.reply_to_id)}">↩ replying to ${escapeHtml(m.reply_to_id)}</button>`
     : "";
@@ -1451,6 +1463,7 @@ function renderMessageCardHtml(m, sessions) {
         <div class="msg-meta-right">
           ${routing.html}
           <span class="type-badge type-${escapeHtml(m.message_type)}">${escapeHtml(m.message_type)}</span>
+          ${e2eeBadge}
           ${ackBadge}
           <span class="msg-time" title="${escapeHtml(m.created_at)}">${escapeHtml(formatTime(m.created_at))}</span>
           <button type="button" class="btn-mini" data-reply-id="${escapeHtml(m.id)}" data-reply-sender="${escapeHtml(m.sender_name)}">↩ Reply</button>
@@ -1647,6 +1660,7 @@ function switchScreen(screen) {
     syncRbacProjectSelect();
     loadProjectMembers().catch(() => {});
     loadUserTokens().catch(() => {});
+    loadAuditEvents().catch(() => {});
   }
 }
 
@@ -1876,6 +1890,63 @@ async function loadUserTokens() {
     if (statusEl) statusEl.textContent = "";
     listEl.innerHTML = `<div class="empty-hint">Unable to load tokens: ${escapeHtml(err.message)}</div>`;
   }
+}
+
+async function loadAuditEvents() {
+  const projectRef = el["rbac-project-select"]?.value || state.activeProject?.id;
+  const listEl = el["rbac-audit-list"];
+  const statusEl = el["rbac-audit-status"];
+  if (!listEl) return;
+
+  if (!projectRef) {
+    state.auditEvents = [];
+    if (statusEl) statusEl.textContent = "";
+    listEl.innerHTML = '<div class="empty-hint">Select a project to view security audit events.</div>';
+    return;
+  }
+
+  try {
+    const events = await apiFetch(
+      `/api/v1/projects/${encodeURIComponent(projectRef)}/audit`
+    );
+    state.auditEvents = Array.isArray(events) ? events : [];
+    if (statusEl) statusEl.textContent = `${state.auditEvents.length} audit event(s)`;
+    renderAuditEvents();
+  } catch (err) {
+    state.auditEvents = [];
+    if (statusEl) statusEl.textContent = "";
+    listEl.innerHTML = `<div class="empty-hint">Unable to load audit log: ${escapeHtml(err.message)}</div>`;
+  }
+}
+
+function renderAuditEvents() {
+  const listEl = el["rbac-audit-list"];
+  if (!listEl) return;
+  if (state.auditEvents.length === 0) {
+    listEl.innerHTML = '<div class="empty-hint">No security audit events recorded for this project yet.</div>';
+    return;
+  }
+  listEl.innerHTML = state.auditEvents
+    .map((ev) => {
+      const actorParts = [];
+      if (ev.actor_user_id) actorParts.push(`user:${ev.actor_user_id}`);
+      if (ev.actor_session_id) actorParts.push(`session:${ev.actor_session_id}`);
+      const actorText = actorParts.length > 0 ? actorParts.join(" · ") : "system";
+      const targetPart = ev.target ? ` → ${ev.target}` : "";
+      const detailPart = ev.detail ? ` · ${ev.detail}` : "";
+      return `
+        <div class="rbac-item-card">
+          <div class="rbac-item-main">
+            <span class="rbac-item-title"><code>${escapeHtml(ev.action)}</code>${escapeHtml(targetPart)}</span>
+            <span class="rbac-item-meta">${escapeHtml(actorText)}${escapeHtml(detailPart)} · ${escapeHtml(formatTime(ev.created_at))}</span>
+          </div>
+          <div class="rbac-item-actions">
+            <span class="rbac-role-badge">${escapeHtml(ev.id)}</span>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
 }
 
 function renderUserTokens() {
@@ -3431,6 +3502,7 @@ function bindEvents() {
     const payload = {
       name: el["new-channel-name"].value.trim(),
       topic: el["new-channel-topic"].value.trim(),
+      e2ee_enabled: Boolean(el["new-channel-e2ee"]?.checked),
     };
     try {
       const ch = await apiFetch(
@@ -3588,8 +3660,12 @@ function bindEvents() {
   });
 
   // Access & RBAC Screen (Screen 3)
-  el["rbac-project-select"]?.addEventListener("change", () => loadProjectMembers());
+  el["rbac-project-select"]?.addEventListener("change", () => {
+    loadProjectMembers();
+    loadAuditEvents();
+  });
   el["btn-rbac-refresh-members"]?.addEventListener("click", () => loadProjectMembers());
+  el["btn-refresh-audit"]?.addEventListener("click", () => loadAuditEvents());
   el["form-add-member"]?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const projectRef = el["rbac-project-select"]?.value || state.activeProject?.id;
@@ -3605,7 +3681,7 @@ function bindEvents() {
         { method: "POST", body: JSON.stringify({ email, role }) }
       );
       el["rbac-member-email"].value = "";
-      await loadProjectMembers();
+      await Promise.all([loadProjectMembers(), loadAuditEvents()]);
       showToast(`Updated ${saved.email} as ${saved.role}`, "success");
     } catch (err) {
       showToast(`Member update failed: ${err.message}`, "error");

@@ -42,6 +42,7 @@ from agent_hub.models import (
     AgentSession,
     Artifact,
     ArtifactUpsert,
+    AuditEvent,
     Channel,
     ChannelCreate,
     ConflictError,
@@ -373,10 +374,11 @@ async def create_project(
     if settings.auth_mode == "google_oauth":
         assert current_user is not None
         await _call_service(
-            service.storage.add_project_member(
+            service.add_project_member(
                 project.id,
                 current_user.email,
                 role="owner",
+                actor_user_id=current_user.id,
             )
         )
     return project
@@ -404,12 +406,32 @@ async def list_project_members(
 async def add_project_member(
     project_ref: str,
     payload: ProjectMemberAdd,
+    current_user: User | None = Depends(require_api_key),
     service: HubService = Depends(get_service),
 ) -> ProjectMember:
     """Invite or update a user's membership and role in a project."""
     return await _call_service(
-        service.storage.add_project_member(project_ref, payload.email, role=payload.role)
+        service.add_project_member(
+            project_ref,
+            payload.email,
+            role=payload.role,
+            actor_user_id=current_user.id if current_user else None,
+        )
     )
+
+
+@router.get(
+    "/projects/{project_ref}/audit",
+    response_model=list[AuditEvent],
+    dependencies=[Depends(require_project_role(ROLE_ADMIN))],
+)
+async def list_audit_events(
+    project_ref: str,
+    limit: int = Query(default=100, ge=1, le=1000),
+    service: HubService = Depends(get_service),
+) -> list[AuditEvent]:
+    """List append-only security audit events for a project."""
+    return await _call_service(service.list_audit_events(project_ref, limit=limit))
 
 
 @router.get(
@@ -916,6 +938,7 @@ async def assign_room_agency(
     channel_name: str,
     payload: RoomAgencyAssignment,
     announce: bool = Query(default=True),
+    current_user: User | None = Depends(require_api_key),
     service: HubService = Depends(get_service),
 ) -> RoomAgency:
     """Assign or update an agent session's role and permissions in a room."""
@@ -925,6 +948,7 @@ async def assign_room_agency(
             channel_name,
             payload,
             announce=announce,
+            actor_user_id=current_user.id if current_user else None,
         )
     )
 
@@ -993,10 +1017,17 @@ async def list_locks(
 async def acquire_lock(
     project_ref: str,
     payload: LockAcquireRequest,
+    current_user: User | None = Depends(require_api_key),
     service: HubService = Depends(get_service),
 ) -> ResourceLock:
     """Acquire or refresh an ephemeral in-memory TTL lock on a file or task resource."""
-    return await _call_service(service.acquire_lock(project_ref, payload))
+    return await _call_service(
+        service.acquire_lock(
+            project_ref,
+            payload,
+            actor_user_id=current_user.id if current_user else None,
+        )
+    )
 
 
 @router.delete(

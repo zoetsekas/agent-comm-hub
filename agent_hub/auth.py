@@ -395,7 +395,7 @@ async def create_token(
 ) -> UserTokenCreated:
     """Create a personal access token (``hub_pat_...``) for the authenticated user."""
     try:
-        return await service.storage.create_user_token(
+        return await service.create_user_token(
             current_user.id,
             payload.name,
             expires_days=payload.expires_days,
@@ -413,7 +413,7 @@ async def revoke_token(
     service: HubService = Depends(_get_service),
 ) -> dict[str, Any]:
     """Revoke a personal access token owned by the authenticated user."""
-    revoked = await service.storage.revoke_user_token(current_user.id, token_id)
+    revoked = await service.revoke_user_token(current_user.id, token_id)
     if not revoked:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

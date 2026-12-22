@@ -23,6 +23,7 @@ from agent_hub.models import (
     AgentSession,
     Artifact,
     ArtifactUpsert,
+    AuditEvent,
     CapabilityCard,
     Channel,
     ChannelCreate,
@@ -86,6 +87,7 @@ CREATE TABLE IF NOT EXISTS channels (
     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
     name TEXT NOT NULL,
     topic TEXT NOT NULL DEFAULT '',
+    e2ee_enabled INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     UNIQUE(project_id, name)
 );
@@ -129,6 +131,8 @@ CREATE TABLE IF NOT EXISTS messages (
     content TEXT NOT NULL,
     reply_to_id TEXT,
     requires_ack INTEGER NOT NULL DEFAULT 0,
+    encrypted INTEGER NOT NULL DEFAULT 0,
+    encryption_alg TEXT,
     metadata_json TEXT NOT NULL DEFAULT '{}',
     has_explicit_targets INTEGER NOT NULL DEFAULT 0,
     routing_mode TEXT NOT NULL DEFAULT 'room_broadcast',
@@ -291,6 +295,19 @@ CREATE TABLE IF NOT EXISTS project_members (
 );
 CREATE INDEX IF NOT EXISTS idx_project_members_user
     ON project_members(user_id, project_id);
+
+CREATE TABLE IF NOT EXISTS audit_events (
+    id TEXT PRIMARY KEY,
+    project_id TEXT,
+    actor_user_id TEXT,
+    actor_session_id TEXT,
+    action TEXT NOT NULL,
+    target TEXT NOT NULL DEFAULT '',
+    detail TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audit_events_project_created
+    ON audit_events(project_id, created_at);
 """
 
 
@@ -437,6 +454,15 @@ class HubStorage:
                 "ALTER TABLE projects ADD COLUMN max_agents INTEGER"
             )
 
+        cursor = await conn.execute("PRAGMA table_info(channels)")
+        channel_rows = await cursor.fetchall()
+        await cursor.close()
+        channel_cols = {str(row["name"]) for row in channel_rows}
+        if "e2ee_enabled" not in channel_cols:
+            await conn.execute(
+                "ALTER TABLE channels ADD COLUMN e2ee_enabled INTEGER NOT NULL DEFAULT 0"
+            )
+
         cursor = await conn.execute("PRAGMA table_info(sessions)")
         session_rows = await cursor.fetchall()
         await cursor.close()
@@ -470,6 +496,14 @@ class HubStorage:
         if "warnings_json" not in existing_cols:
             await conn.execute(
                 "ALTER TABLE messages ADD COLUMN warnings_json TEXT NOT NULL DEFAULT '[]'"
+            )
+        if "encrypted" not in existing_cols:
+            await conn.execute(
+                "ALTER TABLE messages ADD COLUMN encrypted INTEGER NOT NULL DEFAULT 0"
+            )
+        if "encryption_alg" not in existing_cols:
+            await conn.execute(
+                "ALTER TABLE messages ADD COLUMN encryption_alg TEXT"
             )
 
         await conn.execute(
@@ -566,12 +600,14 @@ class HubStorage:
         row: aiosqlite.Row,
         member_session_ids: list[str] | None = None,
     ) -> Channel:
+        keys = set(row.keys())
         members = list(member_session_ids) if member_session_ids is not None else []
         return Channel(
             id=row["id"],
             project_id=row["project_id"],
             name=row["name"],
             topic=row["topic"],
+            e2ee_enabled=bool(row["e2ee_enabled"]) if "e2ee_enabled" in keys else False,
             member_session_ids=members,
             member_count=len(members),
             created_at=row["created_at"],
@@ -686,6 +722,8 @@ class HubStorage:
             content=row["content"],
             reply_to_id=row["reply_to_id"],
             requires_ack=bool(row["requires_ack"]),
+            encrypted=bool(row["encrypted"]) if "encrypted" in keys else False,
+            encryption_alg=row["encryption_alg"] if "encryption_alg" in keys else None,
             acks=list(acks) if acks else [],
             warnings=warnings,
             metadata=json.loads(row["metadata_json"]),
@@ -892,10 +930,17 @@ class HubStorage:
             try:
                 await conn.execute(
                     """
-                    INSERT INTO channels (id, project_id, name, topic, created_at)
-                    VALUES (?, ?, ?, ?, ?)
+                    INSERT INTO channels (id, project_id, name, topic, e2ee_enabled, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
                     """,
-                    (channel_id, project_id, payload.name, payload.topic, now),
+                    (
+                        channel_id,
+                        project_id,
+                        payload.name,
+                        payload.topic,
+                        1 if payload.e2ee_enabled else 0,
+                        now,
+                    ),
                 )
                 await conn.commit()
             except sqlite3.IntegrityError as exc:
@@ -909,6 +954,7 @@ class HubStorage:
             project_id=project_id,
             name=payload.name,
             topic=payload.topic,
+            e2ee_enabled=payload.e2ee_enabled,
             created_at=now,
         )
 
@@ -948,7 +994,7 @@ class HubStorage:
         project_row = await self._resolve_project_row(conn, project_ref)
         cursor = await conn.execute(
             """
-            SELECT id, project_id, name, topic, created_at
+            SELECT id, project_id, name, topic, e2ee_enabled, created_at
             FROM channels
             WHERE project_id = ?
             ORDER BY name ASC
@@ -1084,7 +1130,7 @@ class HubStorage:
             await conn.commit()
 
             cursor = await conn.execute(
-                "SELECT id, project_id, name, topic, created_at FROM channels WHERE id = ? LIMIT 1",
+                "SELECT id, project_id, name, topic, e2ee_enabled, created_at FROM channels WHERE id = ? LIMIT 1",
                 (channel_id,),
             )
             channel_row = await cursor.fetchone()
@@ -1110,7 +1156,7 @@ class HubStorage:
 
             cursor = await conn.execute(
                 """
-                SELECT id, project_id, name, topic, created_at
+                SELECT id, project_id, name, topic, e2ee_enabled, created_at
                 FROM channels
                 WHERE project_id = ? AND name = ?
                 LIMIT 1
@@ -2237,11 +2283,11 @@ class HubStorage:
                 id, project_id, channel_name, sender_session_id,
                 sender_name, sender_harness, sender_harness_session_id,
                 recipient_session_id, recipient_name, message_type,
-                content, reply_to_id, requires_ack, metadata_json,
-                has_explicit_targets, routing_mode, target_group_names_json,
-                warnings_json, created_at
+                content, reply_to_id, requires_ack, encrypted, encryption_alg,
+                metadata_json, has_explicit_targets, routing_mode,
+                target_group_names_json, warnings_json, created_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 msg_id,
@@ -2257,6 +2303,8 @@ class HubStorage:
                 payload.content,
                 payload.reply_to_id,
                 int(payload.requires_ack),
+                int(payload.encrypted),
+                payload.encryption_alg,
                 metadata_json,
                 int(has_explicit_targets),
                 routing_mode,
@@ -2334,6 +2382,8 @@ class HubStorage:
             content=payload.content,
             reply_to_id=payload.reply_to_id,
             requires_ack=payload.requires_ack,
+            encrypted=payload.encrypted,
+            encryption_alg=payload.encryption_alg,
             acks=[],
             warnings=warnings,
             metadata=payload.metadata,
@@ -3594,3 +3644,92 @@ class HubStorage:
         rows = await cursor.fetchall()
         await cursor.close()
         return [self._row_to_project(row) for row in rows]
+
+    @staticmethod
+    def _row_to_audit_event(row: aiosqlite.Row) -> AuditEvent:
+        return AuditEvent(
+            id=str(row["id"]),
+            project_id=row["project_id"],
+            actor_user_id=row["actor_user_id"],
+            actor_session_id=row["actor_session_id"],
+            action=str(row["action"]),
+            target=str(row["target"]),
+            detail=str(row["detail"]),
+            created_at=str(row["created_at"]),
+        )
+
+    async def record_audit_event(
+        self,
+        project_id: str | None,
+        actor_user_id: str | None,
+        actor_session_id: str | None,
+        action: str,
+        target: str = "",
+        detail: str = "",
+    ) -> AuditEvent:
+        """Append an immutable security audit event record."""
+        conn = self._require_conn()
+        clean_action = action.strip()
+        if not clean_action:
+            raise ValidationError("Audit event action cannot be empty")
+        clean_target = (target or "").strip()
+        clean_detail = (detail or "").strip()
+        event_id = generate_id("aud")
+        now = utc_now_iso()
+
+        async with self._write_lock:
+            await conn.execute(
+                """
+                INSERT INTO audit_events (
+                    id, project_id, actor_user_id, actor_session_id,
+                    action, target, detail, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    event_id,
+                    project_id,
+                    actor_user_id,
+                    actor_session_id,
+                    clean_action,
+                    clean_target,
+                    clean_detail,
+                    now,
+                ),
+            )
+            await conn.commit()
+
+        return AuditEvent(
+            id=event_id,
+            project_id=project_id,
+            actor_user_id=actor_user_id,
+            actor_session_id=actor_session_id,
+            action=clean_action,
+            target=clean_target,
+            detail=clean_detail,
+            created_at=now,
+        )
+
+    async def list_audit_events(
+        self,
+        project_ref: str,
+        limit: int = 100,
+    ) -> list[AuditEvent]:
+        """List recent security audit events for a project (newest first)."""
+        conn = self._require_conn()
+        project_row = await self._resolve_project_row(conn, project_ref)
+        clamped_limit = max(1, min(limit, 1000))
+        cursor = await conn.execute(
+            """
+            SELECT id, project_id, actor_user_id, actor_session_id,
+                   action, target, detail, created_at
+            FROM audit_events
+            WHERE project_id = ?
+            ORDER BY created_at DESC, rowid DESC
+            LIMIT ?
+            """,
+            (project_row["id"], clamped_limit),
+        )
+        rows = await cursor.fetchall()
+        await cursor.close()
+        return [self._row_to_audit_event(row) for row in rows]
