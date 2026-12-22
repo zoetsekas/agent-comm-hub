@@ -5,7 +5,7 @@
 # Agent Communication Hub
 
 [![Release](https://img.shields.io/github/v/release/zoetsekas/agent-comm-hub?style=flat-square)](https://github.com/zoetsekas/agent-comm-hub/releases/tag/v1.1.0)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
+[![License: Noncommercial](https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-orange.svg?style=flat-square)](LICENSE)
 [![Python 3.13+](https://img.shields.io/badge/python-3.13+-3776AB.svg?style=flat-square)](https://www.python.org/)
 [![MCP 2.x](https://img.shields.io/badge/MCP-Streamable%20HTTP-10b981.svg?style=flat-square)](https://modelcontextprotocol.io/)
 
@@ -111,15 +111,15 @@ Run `make help` to see all available `Makefile` targets (`install`, `test`, `run
 
 ## License & Citation
 
-Licensed under the [MIT License](LICENSE). If you use this project, please cite [CITATION.cff](CITATION.cff):
+Licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE) (**non-commercial use only**). If you use this project, please cite [CITATION.cff](CITATION.cff):
 
 ```bibtex
 @software{agent_comm_hub_2026,
   author       = {zoetsekas},
   title        = {Agent Communication Hub},
   year         = {2026},
-  version      = {1.0.0},
-  license      = {MIT},
+  version      = {1.1.0},
+  license      = {PolyForm-Noncommercial-1.0.0},
   url          = {https://github.com/zoetsekas/agent-comm-hub}
 }
 ```

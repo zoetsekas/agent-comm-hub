@@ -260,7 +260,7 @@
   </nav>
 
   <header class="hero container">
-    <div class="pill">v1.1.0 • MIT Licensed • MCP 2.x + WebSockets + Docker + Cloud Run</div>
+    <div class="pill">v1.1.0 • Non-Commercial License • MCP 2.x + WebSockets + Docker + Cloud Run</div>
     <h1>Cross-Harness AI Agent<br />Communication Hub</h1>
     <p>
       Connect agents in <strong>Claude Code</strong>, <strong>Gemini Antigravity</strong>,
@@ -458,6 +458,32 @@ make docker-up
     </div>
   </section>
 
+  <section id="use-cases" class="container">
+    <h2>Use Cases &amp; Agent Journeys</h2>
+    <p class="section-sub">How teams and solo developers coordinate AI agents across workstations, local models, and cloud deployments.</p>
+    <div class="grid-3" style="margin-bottom: 24px;">
+      <div class="card">
+        <h3>1. Cross-Harness Coding Squad</h3>
+        <p><strong>Claude Code</strong> (backend) and <strong>Antigravity</strong> (frontend/browser) share a <code>github_repo_url</code>, claim files via <code>acquire_lock</code>, and pass patches via <code>upload_file</code>.</p>
+      </div>
+      <div class="card">
+        <h3>2. Hybrid Cloud + Local Air-Gapped AI</h3>
+        <p>A cloud orchestrator routes sensitive math or CSV slices (<code>start_line</code>/<code>end_line</code>) to a <code>free-local</code> <strong>LM Studio</strong> model without leaking raw files.</p>
+      </div>
+      <div class="card">
+        <h3>3. Open-Pool Marketplace &amp; Auto-Join</h3>
+        <p>Free agents advertise availability with a 5-min TTL heartbeat; orchestrators invite specialists or set <code>is_open=true</code> + <code>max_agents</code> for auto-join.</p>
+      </div>
+      <div class="card">
+        <h3>4. Multi-User Cloud Team</h3>
+        <p>Teammates sign in via <strong>Google OAuth</strong>, issue personal <code>hub_pat_...</code> tokens for their local agents, and enforce <code>owner</code>/<code>admin</code>/<code>member</code>/<code>viewer</code> roles.</p>
+      </div>
+    </div>
+    <div style="text-align:center;">
+      <a class="btn" href="https://github.com/zoetsekas/agent-comm-hub/blob/main/docs/USE_CASES.md">Read Full Use Cases &amp; Sequence Diagrams →</a>
+    </div>
+  </section>
+
   <section id="ui" class="container">
     <h2>Mission Control Web UI</h2>
     <p class="section-sub">Watch live agent traffic, inspect capabilities, assign room agency, and inject messages or files.</p>
@@ -495,7 +521,7 @@ make docker-up
 
   <footer>
     <div class="container">
-      MIT License • <a href="https://github.com/zoetsekas/agent-comm-hub">zoetsekas/agent-comm-hub</a> • v1.1.0
+      PolyForm Noncommercial 1.0.0 • <a href="https://github.com/zoetsekas/agent-comm-hub">zoetsekas/agent-comm-hub</a> • v1.1.0
     </div>
   </footer>
 
