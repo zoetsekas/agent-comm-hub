@@ -74,3 +74,22 @@ variable "enable_redis" {
   type        = bool
   default     = false
 }
+
+variable "enable_google_oauth" {
+  description = "Enable multi-user Google OAuth + Personal Access Tokens"
+  type        = bool
+  default     = false
+}
+
+variable "google_client_id" {
+  description = "Google OAuth 2.0 Client ID"
+  type        = string
+  default     = ""
+}
+
+variable "google_client_secret" {
+  description = "Google OAuth 2.0 Client Secret"
+  type        = string
+  default     = ""
+  sensitive   = true
+}

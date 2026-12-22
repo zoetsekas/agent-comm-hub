@@ -29,6 +29,11 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from agent_hub import __version__
+from agent_hub.auth import (
+    SESSION_COOKIE_NAME,
+    authenticate_oauth_request,
+    get_current_user,
+)
 from agent_hub.config import HubSettings
 from agent_hub.models import (
     AgentDiscoveryQuery,
@@ -56,6 +61,8 @@ from agent_hub.models import (
     Project,
     ProjectCreate,
     ProjectFile,
+    ProjectMember,
+    ProjectMemberAdd,
     ResourceLock,
     RoomAgency,
     RoomAgencyAssignment,
@@ -63,6 +70,7 @@ from agent_hub.models import (
     SessionHeartbeat,
     SessionRegister,
     UsageReport,
+    User,
 )
 from agent_hub.service import HubService
 
@@ -131,6 +139,12 @@ def _verify_api_key(
 ) -> None:
     """Validate optional API key and raise 401 on failure."""
     settings = get_settings(request)
+    if settings.auth_mode == "api_key" and not settings.api_key:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or missing API key",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
     if not is_api_key_valid(
         settings.api_key,
         authorization=authorization,
@@ -148,13 +162,18 @@ async def require_api_key(
     request: Request,
     authorization: str | None = Header(default=None),
     x_api_key: str | None = Header(default=None, alias="X-API-Key"),
-) -> None:
-    """Enforce optional API key authentication when ``settings.api_key`` is configured."""
+    service: HubService = Depends(get_service),
+    settings: HubSettings = Depends(get_settings),
+) -> User | None:
+    """Enforce configured auth mode (``none``, ``api_key``, or ``google_oauth``)."""
+    if settings.auth_mode == "google_oauth":
+        return await get_current_user(request, service, settings)
     _verify_api_key(
         request,
         authorization=authorization,
         x_api_key=x_api_key,
     )
+    return None
 
 
 async def require_api_key_or_query(
@@ -162,14 +181,91 @@ async def require_api_key_or_query(
     authorization: str | None = Header(default=None),
     x_api_key: str | None = Header(default=None, alias="X-API-Key"),
     api_key: str | None = Query(default=None),
-) -> None:
-    """Enforce API key via headers or ``?api_key=`` query param for browser file links."""
+    service: HubService = Depends(get_service),
+    settings: HubSettings = Depends(get_settings),
+) -> User | None:
+    """Enforce auth via headers, cookie, or ``?api_key=`` query param for browser file links."""
+    if settings.auth_mode == "google_oauth":
+        return await get_current_user(request, service, settings)
     _verify_api_key(
         request,
         authorization=authorization,
         x_api_key=x_api_key,
         query_api_key=api_key,
     )
+    return None
+
+
+async def require_project_member(
+    project_ref: str,
+    current_user: User | None = Depends(require_api_key),
+    service: HubService = Depends(get_service),
+    settings: HubSettings = Depends(get_settings),
+) -> None:
+    """In ``google_oauth`` mode, verify the authenticated user belongs to the target project."""
+    if settings.auth_mode != "google_oauth":
+        return
+    assert current_user is not None
+    project = await _call_service(service.get_project(project_ref))
+    if not await service.storage.is_project_member(project.id, current_user.id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"You are not a member of project '{project.slug}'",
+        )
+
+
+async def require_session_project_member(
+    session_id: str,
+    current_user: User | None = Depends(require_api_key),
+    service: HubService = Depends(get_service),
+    settings: HubSettings = Depends(get_settings),
+) -> None:
+    """In ``google_oauth`` mode, verify the user belongs to the session's project."""
+    if settings.auth_mode != "google_oauth":
+        return
+    assert current_user is not None
+    session = await _call_service(service.get_session(session_id))
+    if not await service.storage.is_project_member(session.project_id, current_user.id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You are not a member of this session's project",
+        )
+
+
+async def require_file_project_member(
+    file_id: str,
+    current_user: User | None = Depends(require_api_key),
+    service: HubService = Depends(get_service),
+    settings: HubSettings = Depends(get_settings),
+) -> None:
+    """In ``google_oauth`` mode, verify the user belongs to the file's project."""
+    if settings.auth_mode != "google_oauth":
+        return
+    assert current_user is not None
+    meta, _path = await _call_service(service.get_file(file_id))
+    if not await service.storage.is_project_member(meta.project_id, current_user.id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You are not a member of this file's project",
+        )
+
+
+async def require_file_content_project_member(
+    file_id: str,
+    current_user: User | None = Depends(require_api_key_or_query),
+    service: HubService = Depends(get_service),
+    settings: HubSettings = Depends(get_settings),
+) -> None:
+    """In ``google_oauth`` mode, verify membership for ``GET /files/{file_id}/content``."""
+    if settings.auth_mode != "google_oauth":
+        return
+    assert current_user is not None
+    meta, _path = await _call_service(service.get_file(file_id))
+    if not await service.storage.is_project_member(meta.project_id, current_user.id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You are not a member of this file's project",
+        )
 
 
 def _raise_http_error(exc: Exception) -> NoReturn:
@@ -199,9 +295,16 @@ async def health_check() -> dict[str, str]:
     return {"status": "ok", "version": __version__}
 
 
-@router.get("/projects", response_model=list[Project], dependencies=[Depends(require_api_key)])
-async def list_projects(service: HubService = Depends(get_service)) -> list[Project]:
-    """List all projects with live agent and message counts."""
+@router.get("/projects", response_model=list[Project])
+async def list_projects(
+    current_user: User | None = Depends(require_api_key),
+    service: HubService = Depends(get_service),
+    settings: HubSettings = Depends(get_settings),
+) -> list[Project]:
+    """List projects (scoped to user membership in ``google_oauth`` mode)."""
+    if settings.auth_mode == "google_oauth":
+        assert current_user is not None
+        return await _call_service(service.storage.list_projects_for_user(current_user.id))
     return await _call_service(service.list_projects())
 
 
@@ -209,20 +312,61 @@ async def list_projects(service: HubService = Depends(get_service)) -> list[Proj
     "/projects",
     response_model=Project,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require_api_key)],
 )
 async def create_project(
     payload: ProjectCreate,
+    current_user: User | None = Depends(require_api_key),
     service: HubService = Depends(get_service),
+    settings: HubSettings = Depends(get_settings),
 ) -> Project:
     """Create a new collaboration project."""
-    return await _call_service(service.create_project(payload))
+    project = await _call_service(service.create_project(payload))
+    if settings.auth_mode == "google_oauth":
+        assert current_user is not None
+        await _call_service(
+            service.storage.add_project_member(
+                project.id,
+                current_user.email,
+                role="owner",
+            )
+        )
+    return project
+
+
+@router.get(
+    "/projects/{project_ref}/members",
+    response_model=list[ProjectMember],
+    dependencies=[Depends(require_project_member)],
+)
+async def list_project_members(
+    project_ref: str,
+    service: HubService = Depends(get_service),
+) -> list[ProjectMember]:
+    """List members belonging to a project."""
+    return await _call_service(service.storage.list_project_members(project_ref))
+
+
+@router.post(
+    "/projects/{project_ref}/members",
+    response_model=ProjectMember,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_project_member)],
+)
+async def add_project_member(
+    project_ref: str,
+    payload: ProjectMemberAdd,
+    service: HubService = Depends(get_service),
+) -> ProjectMember:
+    """Invite or update a user's membership and role in a project."""
+    return await _call_service(
+        service.storage.add_project_member(project_ref, payload.email, role=payload.role)
+    )
 
 
 @router.get(
     "/projects/{project_ref}",
     response_model=Project,
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_project_member)],
 )
 async def get_project(
     project_ref: str,
@@ -235,7 +379,7 @@ async def get_project(
 @router.get(
     "/projects/{project_ref}/channels",
     response_model=list[Channel],
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_project_member)],
 )
 async def list_channels(
     project_ref: str,
@@ -249,7 +393,7 @@ async def list_channels(
     "/projects/{project_ref}/channels",
     response_model=Channel,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_project_member)],
 )
 async def create_channel(
     project_ref: str,
@@ -263,7 +407,7 @@ async def create_channel(
 @router.get(
     "/projects/{project_ref}/sessions",
     response_model=list[AgentSession],
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_project_member)],
 )
 async def list_sessions(
     project_ref: str,
@@ -280,7 +424,7 @@ async def list_sessions(
     "/projects/{project_ref}/sessions",
     response_model=AgentSession,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_project_member)],
 )
 async def register_session(
     project_ref: str,
@@ -294,7 +438,7 @@ async def register_session(
 @router.get(
     "/sessions/{session_id}",
     response_model=AgentSession,
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_session_project_member)],
 )
 async def get_session(
     session_id: str,
@@ -307,7 +451,7 @@ async def get_session(
 @router.post(
     "/sessions/{session_id}/heartbeat",
     response_model=AgentSession,
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_session_project_member)],
 )
 async def heartbeat_session(
     session_id: str,
@@ -332,7 +476,7 @@ def _compact_inbox_payload(inbox: InboxResponse) -> dict[str, Any]:
 @router.get(
     "/sessions/{session_id}/inbox",
     response_model=None,
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_session_project_member)],
 )
 async def fetch_inbox(
     session_id: str,
@@ -359,7 +503,7 @@ async def fetch_inbox(
 @router.post(
     "/sessions/{session_id}/wait",
     response_model=None,
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_session_project_member)],
 )
 async def wait_for_messages(
     session_id: str,
@@ -392,7 +536,7 @@ async def wait_for_messages(
 @router.get(
     "/projects/{project_ref}/messages",
     response_model=list[Message],
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_project_member)],
 )
 async def list_messages(
     project_ref: str,
@@ -418,7 +562,7 @@ async def list_messages(
     "/projects/{project_ref}/messages",
     response_model=MessageSendResponse,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_project_member)],
 )
 async def send_message(
     project_ref: str,
@@ -438,7 +582,7 @@ async def send_message(
     "/projects/{project_ref}/messages/ingest",
     response_model=IngestBatchResponse,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_project_member)],
 )
 async def ingest_messages(
     project_ref: str,
@@ -452,7 +596,7 @@ async def ingest_messages(
 @router.get(
     "/projects/{project_ref}/artifacts",
     response_model=list[Artifact],
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_project_member)],
 )
 async def list_artifacts(
     project_ref: str,
@@ -465,7 +609,7 @@ async def list_artifacts(
 @router.put(
     "/projects/{project_ref}/artifacts",
     response_model=Artifact,
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_project_member)],
 )
 async def upsert_artifact(
     project_ref: str,
@@ -479,7 +623,7 @@ async def upsert_artifact(
 @router.get(
     "/projects/{project_ref}/artifacts/{key}",
     response_model=Artifact,
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_project_member)],
 )
 async def get_artifact(
     project_ref: str,
@@ -493,7 +637,7 @@ async def get_artifact(
 @router.post(
     "/projects/{project_ref}/channels/{channel_name}/join",
     response_model=Channel,
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_project_member)],
 )
 async def join_room(
     project_ref: str,
@@ -510,7 +654,7 @@ async def join_room(
 @router.post(
     "/projects/{project_ref}/channels/{channel_name}/leave",
     response_model=Channel,
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_project_member)],
 )
 async def leave_room(
     project_ref: str,
@@ -527,7 +671,7 @@ async def leave_room(
 @router.get(
     "/projects/{project_ref}/channels/{channel_name}/members",
     response_model=list[AgentSession],
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_project_member)],
 )
 async def list_room_members(
     project_ref: str,
@@ -541,7 +685,7 @@ async def list_room_members(
 @router.get(
     "/projects/{project_ref}/groups",
     response_model=list[AgentGroup],
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_project_member)],
 )
 async def list_groups(
     project_ref: str,
@@ -555,7 +699,7 @@ async def list_groups(
 @router.put(
     "/projects/{project_ref}/groups",
     response_model=AgentGroup,
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_project_member)],
 )
 async def upsert_group(
     project_ref: str,
@@ -569,7 +713,7 @@ async def upsert_group(
 @router.get(
     "/projects/{project_ref}/groups/{group_ref}",
     response_model=AgentGroup,
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_project_member)],
 )
 async def get_group(
     project_ref: str,
@@ -584,7 +728,7 @@ async def get_group(
     "/projects/{project_ref}/files",
     response_model=ProjectFile,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_project_member)],
 )
 async def upload_file(
     project_ref: str,
@@ -599,7 +743,7 @@ async def upload_file(
     "/projects/{project_ref}/files/multipart",
     response_model=ProjectFile,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_project_member)],
 )
 async def upload_file_multipart(
     project_ref: str,
@@ -629,7 +773,7 @@ async def upload_file_multipart(
 @router.get(
     "/projects/{project_ref}/files",
     response_model=list[ProjectFile],
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_project_member)],
 )
 async def list_files(
     project_ref: str,
@@ -643,7 +787,7 @@ async def list_files(
 @router.get(
     "/files/{file_id}",
     response_model=ProjectFile,
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_file_project_member)],
 )
 async def get_file_metadata(
     file_id: str,
@@ -657,7 +801,7 @@ async def get_file_metadata(
 @router.get(
     "/files/{file_id}/download",
     response_model=FileDownloadResponse,
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_file_project_member)],
 )
 async def download_file_payload(
     file_id: str,
@@ -680,7 +824,7 @@ async def download_file_payload(
 @router.get(
     "/projects/{project_ref}/agencies",
     response_model=list[RoomAgency],
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_project_member)],
 )
 async def list_room_agencies(
     project_ref: str,
@@ -696,7 +840,7 @@ async def list_room_agencies(
 @router.put(
     "/projects/{project_ref}/channels/{channel_name}/agency",
     response_model=RoomAgency,
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_project_member)],
 )
 async def assign_room_agency(
     project_ref: str,
@@ -719,7 +863,7 @@ async def assign_room_agency(
 @router.post(
     "/projects/{project_ref}/discover",
     response_model=AgentDiscoveryResponse,
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_project_member)],
 )
 async def discover_agents(
     project_ref: str,
@@ -733,7 +877,7 @@ async def discover_agents(
 @router.post(
     "/sessions/{session_id}/usage",
     response_model=AgentSession,
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_session_project_member)],
 )
 async def report_session_usage(
     session_id: str,
@@ -747,7 +891,7 @@ async def report_session_usage(
 @router.post(
     "/projects/{project_ref}/messages/{message_id}/ack",
     response_model=MessageAck,
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_project_member)],
 )
 async def ack_message(
     project_ref: str,
@@ -762,7 +906,7 @@ async def ack_message(
 @router.get(
     "/projects/{project_ref}/locks",
     response_model=list[ResourceLock],
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_project_member)],
 )
 async def list_locks(
     project_ref: str,
@@ -775,7 +919,7 @@ async def list_locks(
 @router.post(
     "/projects/{project_ref}/locks",
     response_model=ResourceLock,
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_project_member)],
 )
 async def acquire_lock(
     project_ref: str,
@@ -789,7 +933,7 @@ async def acquire_lock(
 @router.delete(
     "/projects/{project_ref}/locks",
     response_model=dict[str, Any],
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_project_member)],
 )
 async def release_lock(
     project_ref: str,
@@ -803,7 +947,7 @@ async def release_lock(
 
 @router.get(
     "/files/{file_id}/content",
-    dependencies=[Depends(require_api_key_or_query)],
+    dependencies=[Depends(require_file_content_project_member)],
 )
 async def get_file_content(
     file_id: str,
@@ -834,14 +978,31 @@ async def websocket_stream(
     settings: HubSettings = websocket.app.state.settings
     service: HubService = websocket.app.state.service
 
-    if not is_api_key_valid(
-        settings.api_key,
-        authorization=websocket.headers.get("authorization"),
-        x_api_key=websocket.headers.get("x-api-key"),
-        query_api_key=websocket.query_params.get("api_key"),
-    ):
-        await websocket.close(code=1008, reason="Unauthorized")
-        return
+    current_user: User | None = None
+    if settings.auth_mode == "google_oauth":
+        current_user = await authenticate_oauth_request(
+            service=service,
+            settings=settings,
+            session_cookie=websocket.cookies.get(SESSION_COOKIE_NAME),
+            authorization=websocket.headers.get("authorization"),
+            x_api_key=websocket.headers.get("x-api-key"),
+            query_api_key=websocket.query_params.get("api_key"),
+        )
+        if current_user is None:
+            await websocket.close(code=1008, reason="Unauthorized")
+            return
+    else:
+        if settings.auth_mode == "api_key" and not settings.api_key:
+            await websocket.close(code=1008, reason="Unauthorized")
+            return
+        if not is_api_key_valid(
+            settings.api_key,
+            authorization=websocket.headers.get("authorization"),
+            x_api_key=websocket.headers.get("x-api-key"),
+            query_api_key=websocket.query_params.get("api_key"),
+        ):
+            await websocket.close(code=1008, reason="Unauthorized")
+            return
 
     project_id: str | None = None
     if project_ref:
@@ -851,6 +1012,11 @@ async def websocket_stream(
         except (NotFoundError, KeyError):
             await websocket.close(code=1008, reason="Project not found")
             return
+
+        if settings.auth_mode == "google_oauth" and current_user is not None:
+            if not await service.storage.is_project_member(project_id, current_user.id):
+                await websocket.close(code=1008, reason="Forbidden")
+                return
 
     await websocket.accept()
     send_lock = asyncio.Lock()
@@ -876,6 +1042,15 @@ async def websocket_stream(
                 try:
                     while True:
                         event = await queue.get()
+                        if (
+                            project_id is None
+                            and settings.auth_mode == "google_oauth"
+                            and current_user is not None
+                            and not await service.storage.is_project_member(
+                                event.project_id, current_user.id
+                            )
+                        ):
+                            continue
                         await _send_safe(event.model_dump())
                 except WebSocketDisconnect:
                     pass

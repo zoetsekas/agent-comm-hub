@@ -40,12 +40,16 @@ from agent_hub.models import (
     Project,
     ProjectCreate,
     ProjectFile,
+    ProjectMember,
     ResourceLock,
     RoomAgency,
     RoomAgencyAssignment,
     SessionRegister,
     SessionStatus,
     UsageReport,
+    User,
+    UserToken,
+    UserTokenCreated,
     ValidationError,
 )
 from agent_hub.storage import HubStorage
@@ -700,3 +704,64 @@ class HubService:
             for (pid, _resource), (lock, _expiry) in self._locks.items()
             if pid == project.id
         ]
+
+    async def upsert_google_user(
+        self,
+        email: str,
+        name: str,
+        avatar_url: str = "",
+        provider_sub: str | None = None,
+    ) -> User:
+        """Create or update a Google-authenticated user account."""
+        return await self.storage.upsert_google_user(
+            email=email,
+            name=name,
+            avatar_url=avatar_url,
+            provider_sub=provider_sub,
+        )
+
+    async def create_user_token(
+        self,
+        user_id: str,
+        name: str,
+        expires_days: int | None = None,
+    ) -> UserTokenCreated:
+        """Create a personal access token (PAT) for a user."""
+        return await self.storage.create_user_token(
+            user_id=user_id,
+            name=name,
+            expires_days=expires_days,
+        )
+
+    async def authenticate_pat(self, plaintext_token: str) -> User | None:
+        """Authenticate a personal access token."""
+        return await self.storage.authenticate_pat(plaintext_token)
+
+    async def list_user_tokens(self, user_id: str) -> list[UserToken]:
+        """List personal access tokens owned by a user."""
+        return await self.storage.list_user_tokens(user_id)
+
+    async def revoke_user_token(self, user_id: str, token_id: str) -> bool:
+        """Revoke a personal access token owned by a user."""
+        return await self.storage.revoke_user_token(user_id, token_id)
+
+    async def add_project_member(
+        self,
+        project_ref: str,
+        email: str,
+        role: str = "member",
+    ) -> ProjectMember:
+        """Add or update a user's membership in a project."""
+        return await self.storage.add_project_member(project_ref, email, role=role)
+
+    async def list_project_members(self, project_ref: str) -> list[ProjectMember]:
+        """List members of a project."""
+        return await self.storage.list_project_members(project_ref)
+
+    async def is_project_member(self, project_id: str, user_id: str) -> bool:
+        """Check whether a user is a member of a project."""
+        return await self.storage.is_project_member(project_id, user_id)
+
+    async def list_projects_for_user(self, user_id: str) -> list[Project]:
+        """List projects belonging to a user."""
+        return await self.storage.list_projects_for_user(user_id)

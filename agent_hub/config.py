@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+from typing import Literal
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -23,6 +24,11 @@ class HubSettings(BaseSettings):
     files_dir: str = "data/files"
     max_file_size_bytes: int = 25 * 1024 * 1024
     api_key: str | None = None
+    auth_mode: Literal["none", "api_key", "google_oauth"] = "none"
+    google_client_id: str | None = None
+    google_client_secret: str | None = None
+    jwt_secret: str = "dev-insecure-change-me"
+    public_base_url: str | None = None
     log_level: str = "INFO"
     default_wait_timeout: float = 30.0
     max_wait_timeout: float = 120.0

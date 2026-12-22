@@ -8,7 +8,9 @@ import hashlib
 import json
 import logging
 import mimetypes
+import secrets
 import sqlite3
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import aiosqlite
@@ -42,12 +44,16 @@ from agent_hub.models import (
     Project,
     ProjectCreate,
     ProjectFile,
+    ProjectMember,
     RoomAgency,
     RoomAgencyAssignment,
     RoutingMode,
     SessionRegister,
     SessionStatus,
     UsageReport,
+    User,
+    UserToken,
+    UserTokenCreated,
     ValidationError,
     default_permissions_for_role,
     format_compact_agent_card,
@@ -239,6 +245,47 @@ CREATE TABLE IF NOT EXISTS message_acks (
 );
 CREATE INDEX IF NOT EXISTS idx_message_acks_seq
     ON message_acks(message_seq, created_at);
+
+CREATE TABLE IF NOT EXISTS users (
+    id TEXT PRIMARY KEY,
+    email TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL DEFAULT '',
+    avatar_url TEXT NOT NULL DEFAULT '',
+    provider TEXT NOT NULL DEFAULT 'google',
+    provider_sub TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_users_email
+    ON users(email);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_provider_sub
+    ON users(provider, provider_sub)
+    WHERE provider_sub IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS user_tokens (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    prefix TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    last_used_at TEXT,
+    expires_at TEXT,
+    revoked_at TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_user_tokens_user
+    ON user_tokens(user_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_user_tokens_hash
+    ON user_tokens(token_hash);
+
+CREATE TABLE IF NOT EXISTS project_members (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    role TEXT NOT NULL DEFAULT 'member',
+    added_at TEXT NOT NULL,
+    PRIMARY KEY (project_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_project_members_user
+    ON project_members(user_id, project_id);
 """
 
 
@@ -3047,3 +3094,365 @@ class HubStorage:
             note=payload.note,
             created_at=now,
         )
+
+    @staticmethod
+    def _row_to_user(row: aiosqlite.Row) -> User:
+        return User(
+            id=str(row["id"]),
+            email=str(row["email"]),
+            name=str(row["name"]),
+            avatar_url=str(row["avatar_url"]),
+            provider=str(row["provider"]),
+            created_at=str(row["created_at"]),
+        )
+
+    @staticmethod
+    def _row_to_user_token(row: aiosqlite.Row) -> UserToken:
+        return UserToken(
+            id=str(row["id"]),
+            user_id=str(row["user_id"]),
+            name=str(row["name"]),
+            prefix=str(row["prefix"]),
+            last_used_at=row["last_used_at"],
+            expires_at=row["expires_at"],
+            revoked_at=row["revoked_at"],
+            created_at=str(row["created_at"]),
+        )
+
+    @staticmethod
+    def _row_to_project_member(row: aiosqlite.Row) -> ProjectMember:
+        return ProjectMember(
+            project_id=str(row["project_id"]),
+            user_id=str(row["user_id"]),
+            email=str(row["email"]),
+            name=str(row["name"]),
+            role=str(row["role"]),
+            added_at=str(row["added_at"]),
+        )
+
+    async def upsert_google_user(
+        self,
+        email: str,
+        name: str,
+        avatar_url: str = "",
+        provider_sub: str | None = None,
+    ) -> User:
+        """Create or update a Google-authenticated user account."""
+        conn = self._require_conn()
+        clean_email = email.strip().lower()
+        if not clean_email or "@" not in clean_email:
+            raise ValidationError("A valid email address is required")
+        clean_name = name.strip() or clean_email.split("@", 1)[0]
+        clean_avatar = (avatar_url or "").strip()
+        clean_sub = provider_sub.strip() if provider_sub and provider_sub.strip() else None
+        now = utc_now_iso()
+
+        async with self._write_lock:
+            if clean_sub is not None:
+                cursor = await conn.execute(
+                    """
+                    SELECT id, email, name, avatar_url, provider, provider_sub, created_at
+                    FROM users
+                    WHERE (provider = 'google' AND provider_sub = ?) OR email = ?
+                    LIMIT 1
+                    """,
+                    (clean_sub, clean_email),
+                )
+            else:
+                cursor = await conn.execute(
+                    """
+                    SELECT id, email, name, avatar_url, provider, provider_sub, created_at
+                    FROM users
+                    WHERE email = ?
+                    LIMIT 1
+                    """,
+                    (clean_email,),
+                )
+            existing = await cursor.fetchone()
+            await cursor.close()
+
+            if existing is not None:
+                user_id = str(existing["id"])
+                created_at = str(existing["created_at"])
+                await conn.execute(
+                    """
+                    UPDATE users
+                    SET email = ?,
+                        name = ?,
+                        avatar_url = ?,
+                        provider_sub = COALESCE(?, provider_sub)
+                    WHERE id = ?
+                    """,
+                    (clean_email, clean_name, clean_avatar, clean_sub, user_id),
+                )
+                await conn.commit()
+                return User(
+                    id=user_id,
+                    email=clean_email,
+                    name=clean_name,
+                    avatar_url=clean_avatar,
+                    provider=str(existing["provider"]),
+                    created_at=created_at,
+                )
+
+            user_id = generate_id("usr")
+            await conn.execute(
+                """
+                INSERT INTO users (id, email, name, avatar_url, provider, provider_sub, created_at)
+                VALUES (?, ?, ?, ?, 'google', ?, ?)
+                """,
+                (user_id, clean_email, clean_name, clean_avatar, clean_sub, now),
+            )
+            await conn.commit()
+
+        return User(
+            id=user_id,
+            email=clean_email,
+            name=clean_name,
+            avatar_url=clean_avatar,
+            provider="google",
+            created_at=now,
+        )
+
+    async def get_user(self, user_id: str) -> User | None:
+        """Retrieve a user by ID, or None if not found."""
+        conn = self._require_conn()
+        cursor = await conn.execute(
+            "SELECT id, email, name, avatar_url, provider, created_at FROM users WHERE id = ? LIMIT 1",
+            (user_id.strip(),),
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
+        return self._row_to_user(row) if row is not None else None
+
+    async def create_user_token(
+        self,
+        user_id: str,
+        name: str,
+        expires_days: int | None = None,
+    ) -> UserTokenCreated:
+        """Mint a personal access token (``hub_pat_<32hex>``) and store its SHA-256 hash."""
+        conn = self._require_conn()
+        clean_name = name.strip()
+        if not clean_name:
+            raise ValidationError("Token name cannot be empty")
+        if expires_days is not None and (expires_days < 1 or expires_days > 365):
+            raise ValidationError("expires_days must be between 1 and 365")
+
+        plaintext_token = f"hub_pat_{secrets.token_hex(16)}"
+        prefix = plaintext_token[:16]
+        token_hash = hashlib.sha256(plaintext_token.encode("utf-8")).hexdigest()
+        token_id = generate_id("pat")
+        now_dt = datetime.now(UTC)
+        now = now_dt.isoformat().replace("+00:00", "Z")
+        expires_at = (
+            (now_dt + timedelta(days=expires_days)).isoformat().replace("+00:00", "Z")
+            if expires_days is not None
+            else None
+        )
+
+        async with self._write_lock:
+            cursor = await conn.execute("SELECT 1 FROM users WHERE id = ? LIMIT 1", (user_id,))
+            user_exists = await cursor.fetchone()
+            await cursor.close()
+            if user_exists is None:
+                raise NotFoundError(f"User '{user_id}' not found")
+
+            await conn.execute(
+                """
+                INSERT INTO user_tokens (
+                    id, user_id, name, prefix, token_hash,
+                    last_used_at, expires_at, revoked_at, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, NULL, ?, NULL, ?)
+                """,
+                (token_id, user_id, clean_name, prefix, token_hash, expires_at, now),
+            )
+            await conn.commit()
+
+        token = UserToken(
+            id=token_id,
+            user_id=user_id,
+            name=clean_name,
+            prefix=prefix,
+            last_used_at=None,
+            expires_at=expires_at,
+            revoked_at=None,
+            created_at=now,
+        )
+        return UserTokenCreated(token=token, plaintext_token=plaintext_token)
+
+    async def authenticate_pat(self, plaintext_token: str) -> User | None:
+        """Validate a plaintext ``hub_pat_...`` token, update ``last_used_at``, and return the User."""
+        token = plaintext_token.strip()
+        if not token.startswith("hub_pat_"):
+            return None
+        conn = self._require_conn()
+        token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+        cursor = await conn.execute(
+            """
+            SELECT t.id AS token_id, t.expires_at,
+                   u.id, u.email, u.name, u.avatar_url, u.provider, u.created_at
+            FROM user_tokens t
+            JOIN users u ON u.id = t.user_id
+            WHERE t.token_hash = ? AND t.revoked_at IS NULL
+            LIMIT 1
+            """,
+            (token_hash,),
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
+        if row is None:
+            return None
+
+        if row["expires_at"] is not None:
+            exp_dt = datetime.fromisoformat(str(row["expires_at"]).replace("Z", "+00:00"))
+            if exp_dt <= datetime.now(UTC):
+                return None
+
+        now = utc_now_iso()
+        async with self._write_lock:
+            await conn.execute(
+                "UPDATE user_tokens SET last_used_at = ? WHERE id = ?",
+                (now, str(row["token_id"])),
+            )
+            await conn.commit()
+
+        return self._row_to_user(row)
+
+    async def list_user_tokens(self, user_id: str) -> list[UserToken]:
+        """List all personal access tokens belonging to a user."""
+        conn = self._require_conn()
+        cursor = await conn.execute(
+            """
+            SELECT id, user_id, name, prefix, last_used_at, expires_at, revoked_at, created_at
+            FROM user_tokens
+            WHERE user_id = ?
+            ORDER BY created_at DESC
+            """,
+            (user_id,),
+        )
+        rows = await cursor.fetchall()
+        await cursor.close()
+        return [self._row_to_user_token(row) for row in rows]
+
+    async def revoke_user_token(self, user_id: str, token_id: str) -> bool:
+        """Revoke an active personal access token owned by ``user_id``."""
+        conn = self._require_conn()
+        now = utc_now_iso()
+        async with self._write_lock:
+            cursor = await conn.execute(
+                """
+                UPDATE user_tokens
+                SET revoked_at = ?
+                WHERE id = ? AND user_id = ? AND revoked_at IS NULL
+                """,
+                (now, token_id.strip(), user_id),
+            )
+            changed = cursor.rowcount
+            await cursor.close()
+            await conn.commit()
+        return changed > 0
+
+    async def add_project_member(
+        self,
+        project_ref: str,
+        email: str,
+        role: str = "member",
+    ) -> ProjectMember:
+        """Add or update a user's membership and role in a project."""
+        conn = self._require_conn()
+        clean_email = email.strip().lower()
+        if not clean_email or "@" not in clean_email:
+            raise ValidationError("A valid email address is required")
+        if role not in ("owner", "admin", "member", "viewer"):
+            raise ValidationError(f"Invalid project role '{role}'")
+        now = utc_now_iso()
+
+        async with self._write_lock:
+            project_row = await self._resolve_project_row(conn, project_ref)
+            project_id = str(project_row["id"])
+
+            cursor = await conn.execute(
+                "SELECT id, email, name FROM users WHERE email = ? LIMIT 1",
+                (clean_email,),
+            )
+            user_row = await cursor.fetchone()
+            await cursor.close()
+            if user_row is None:
+                raise NotFoundError(f"User with email '{clean_email}' not found")
+
+            user_id = str(user_row["id"])
+            await conn.execute(
+                """
+                INSERT INTO project_members (project_id, user_id, role, added_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(project_id, user_id) DO UPDATE SET
+                    role = excluded.role
+                """,
+                (project_id, user_id, role, now),
+            )
+            await conn.commit()
+
+        return ProjectMember(
+            project_id=project_id,
+            user_id=user_id,
+            email=str(user_row["email"]),
+            name=str(user_row["name"]),
+            role=role,
+            added_at=now,
+        )
+
+    async def list_project_members(self, project_ref: str) -> list[ProjectMember]:
+        """List all user members of a project."""
+        conn = self._require_conn()
+        project_row = await self._resolve_project_row(conn, project_ref)
+        cursor = await conn.execute(
+            """
+            SELECT pm.project_id, pm.user_id, u.email, u.name, pm.role, pm.added_at
+            FROM project_members pm
+            JOIN users u ON u.id = pm.user_id
+            WHERE pm.project_id = ?
+            ORDER BY pm.added_at ASC
+            """,
+            (project_row["id"],),
+        )
+        rows = await cursor.fetchall()
+        await cursor.close()
+        return [self._row_to_project_member(row) for row in rows]
+
+    async def is_project_member(self, project_id: str, user_id: str) -> bool:
+        """Check whether ``user_id`` is a member of ``project_id``."""
+        conn = self._require_conn()
+        cursor = await conn.execute(
+            """
+            SELECT 1
+            FROM project_members
+            WHERE project_id = ? AND user_id = ?
+            LIMIT 1
+            """,
+            (project_id, user_id),
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
+        return row is not None
+
+    async def list_projects_for_user(self, user_id: str) -> list[Project]:
+        """List projects the given user belongs to, ordered by creation time."""
+        conn = self._require_conn()
+        cursor = await conn.execute(
+            """
+            SELECT p.id, p.slug, p.name, p.description, p.created_at,
+                   (SELECT COUNT(*) FROM sessions s WHERE s.project_id = p.id) AS agent_count,
+                   (SELECT COUNT(*) FROM messages m WHERE m.project_id = p.id) AS message_count
+            FROM projects p
+            INNER JOIN project_members pm ON pm.project_id = p.id
+            WHERE pm.user_id = ?
+            ORDER BY p.created_at ASC
+            """,
+            (user_id,),
+        )
+        rows = await cursor.fetchall()
+        await cursor.close()
+        return [self._row_to_project(row) for row in rows]

@@ -189,6 +189,81 @@ class Project(BaseModel):
     message_count: int = 0
 
 
+ProjectRole = Literal["owner", "admin", "member", "viewer"]
+
+
+class User(BaseModel):
+    """Authenticated human user account."""
+
+    id: str
+    email: str
+    name: str
+    avatar_url: str = ""
+    provider: str = "google"
+    created_at: str
+
+
+class UserTokenCreate(BaseModel):
+    """Payload to mint a personal access token (PAT) for CLI/MCP agents."""
+
+    name: str
+    expires_days: int | None = Field(default=None, ge=1, le=365)
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValidationError("Token name cannot be empty")
+        return cleaned
+
+
+class UserToken(BaseModel):
+    """Stored personal access token metadata (without secret hash or plaintext)."""
+
+    id: str
+    user_id: str
+    name: str
+    prefix: str
+    last_used_at: str | None = None
+    expires_at: str | None = None
+    revoked_at: str | None = None
+    created_at: str
+
+
+class UserTokenCreated(BaseModel):
+    """Response returned once upon creating a personal access token."""
+
+    token: UserToken
+    plaintext_token: str
+
+
+class ProjectMemberAdd(BaseModel):
+    """Payload to invite or update a user's membership in a project."""
+
+    email: str
+    role: ProjectRole = "member"
+
+    @field_validator("email")
+    @classmethod
+    def _validate_email(cls, value: str) -> str:
+        cleaned = value.strip().lower()
+        if not cleaned or "@" not in cleaned:
+            raise ValidationError("A valid email address is required")
+        return cleaned
+
+
+class ProjectMember(BaseModel):
+    """Project membership record binding a user and role to a project."""
+
+    project_id: str
+    user_id: str
+    email: str
+    name: str
+    role: str
+    added_at: str
+
+
 class ChannelCreate(BaseModel):
     """Payload to create a topic channel inside a project."""
 

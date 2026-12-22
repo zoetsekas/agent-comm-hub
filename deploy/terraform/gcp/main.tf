@@ -204,3 +204,25 @@ resource "google_redis_instance" "hub" {
 
   depends_on = [google_project_service.redis]
 }
+
+# 7. Optional Google OAuth + JWT Secret for Multi-User Cloud Auth
+resource "random_password" "jwt_secret" {
+  count   = var.enable_google_oauth ? 1 : 0
+  length  = 48
+  special = false
+}
+
+resource "google_secret_manager_secret" "jwt_secret" {
+  count     = var.enable_google_oauth ? 1 : 0
+  secret_id = "${var.service_name}-jwt-secret"
+  replication {
+    auto {}
+  }
+  depends_on = [google_project_service.required]
+}
+
+resource "google_secret_manager_secret_version" "jwt_secret" {
+  count       = var.enable_google_oauth ? 1 : 0
+  secret      = google_secret_manager_secret.jwt_secret[0].id
+  secret_data = random_password.jwt_secret[0].result
+}
