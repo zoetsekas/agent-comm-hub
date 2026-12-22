@@ -7,16 +7,50 @@
   <style>
     :root {
       --bg: #0b0f19;
+      --nav-bg: rgba(11, 15, 25, 0.9);
       --surface: #111827;
       --surface-2: #1a2234;
+      --code-bg: #070a12;
+      --code-text: #d1d5db;
       --border: #263147;
       --text: #e5e7eb;
+      --heading: #ffffff;
       --muted: #9ca3af;
       --accent: #6366f1;
       --accent-hover: #818cf8;
       --green: #10b981;
       --amber: #f59e0b;
       --cyan: #06b6d4;
+    }
+    :root[data-theme="light"] {
+      --bg: #f8fafc;
+      --nav-bg: rgba(248, 250, 252, 0.9);
+      --surface: #ffffff;
+      --surface-2: #f1f5f9;
+      --code-bg: #0f172a;
+      --code-text: #e2e8f0;
+      --border: #e2e8f0;
+      --text: #1e293b;
+      --heading: #0f172a;
+      --muted: #475569;
+      --accent: #4f46e5;
+      --accent-hover: #4338ca;
+    }
+    @media (prefers-color-scheme: light) {
+      :root[data-theme="system"] {
+        --bg: #f8fafc;
+        --nav-bg: rgba(248, 250, 252, 0.9);
+        --surface: #ffffff;
+        --surface-2: #f1f5f9;
+        --code-bg: #0f172a;
+        --code-text: #e2e8f0;
+        --border: #e2e8f0;
+        --text: #1e293b;
+        --heading: #0f172a;
+        --muted: #475569;
+        --accent: #4f46e5;
+        --accent-hover: #4338ca;
+      }
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
@@ -32,7 +66,7 @@
     /* Nav */
     nav {
       border-bottom: 1px solid var(--border);
-      background: rgba(11, 15, 25, 0.9);
+      background: var(--nav-bg);
       backdrop-filter: blur(10px);
       position: sticky;
       top: 0;
@@ -44,11 +78,22 @@
       justify-content: space-between;
       height: 64px;
     }
-    .brand { font-weight: 700; font-size: 1.05rem; color: #fff; display: flex; align-items: center; gap: 10px; }
+    .brand { font-weight: 700; font-size: 1.05rem; color: var(--heading); display: flex; align-items: center; gap: 10px; }
     .brand-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--green); box-shadow: 0 0 10px var(--green); }
-    .nav-links { display: flex; gap: 24px; font-size: 0.92rem; }
+    .nav-right { display: flex; align-items: center; gap: 20px; }
+    .nav-links { display: flex; gap: 20px; font-size: 0.92rem; }
     .nav-links a { color: var(--muted); }
-    .nav-links a:hover { color: #fff; text-decoration: none; }
+    .nav-links a:hover { color: var(--heading); text-decoration: none; }
+    .theme-select {
+      background: var(--surface);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 5px 10px;
+      font-size: 0.84rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
 
     /* Hero */
     .hero { padding: 76px 0 56px; text-align: center; }
@@ -63,7 +108,7 @@
       font-weight: 600;
       margin-bottom: 18px;
     }
-    h1 { font-size: clamp(2.1rem, 4vw, 3.2rem); line-height: 1.15; font-weight: 800; color: #fff; margin-bottom: 18px; }
+    h1 { font-size: clamp(2.1rem, 4vw, 3.2rem); line-height: 1.15; font-weight: 800; color: var(--heading); margin-bottom: 18px; }
     .hero p { max-width: 720px; margin: 0 auto 28px; color: var(--muted); font-size: 1.1rem; }
     .cta-row { display: flex; justify-content: center; gap: 14px; flex-wrap: wrap; }
     .btn {
@@ -76,16 +121,16 @@
       font-size: 0.95rem;
       border: 1px solid var(--border);
       background: var(--surface);
-      color: #fff;
+      color: var(--heading);
       transition: 0.15s ease;
     }
     .btn:hover { background: var(--surface-2); text-decoration: none; }
-    .btn-primary { background: var(--accent); border-color: var(--accent); }
+    .btn-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
     .btn-primary:hover { background: var(--accent-hover); }
 
     /* Sections */
     section { padding: 52px 0; border-top: 1px solid var(--border); }
-    h2 { font-size: 1.65rem; color: #fff; margin-bottom: 10px; }
+    h2 { font-size: 1.65rem; color: var(--heading); margin-bottom: 10px; }
     .section-sub { color: var(--muted); margin-bottom: 28px; }
 
     /* Grid */
@@ -96,18 +141,18 @@
       border-radius: 14px;
       padding: 22px;
     }
-    .card h3 { font-size: 1.05rem; color: #fff; margin-bottom: 8px; }
+    .card h3 { font-size: 1.05rem; color: var(--heading); margin-bottom: 8px; }
     .card p { color: var(--muted); font-size: 0.93rem; }
 
     /* Code */
     pre {
-      background: #070a12;
+      background: var(--code-bg);
       border: 1px solid var(--border);
       border-radius: 12px;
       padding: 18px;
       overflow-x: auto;
       font-size: 0.88rem;
-      color: #d1d5db;
+      color: var(--code-text);
     }
     .tabs { display: flex; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; }
     .tab-btn {
@@ -134,7 +179,7 @@
     }
     .shot-card img { width: 100%; display: block; border-bottom: 1px solid var(--border); }
     .shot-cap { padding: 14px 18px; font-size: 0.9rem; color: var(--muted); }
-    .shot-cap strong { color: #fff; display: block; margin-bottom: 2px; }
+    .shot-cap strong { color: var(--heading); display: block; margin-bottom: 2px; }
 
     footer {
       border-top: 1px solid var(--border);
@@ -149,11 +194,18 @@
   <nav>
     <div class="container nav-inner">
       <div class="brand"><span class="brand-dot"></span> Agent Communication Hub</div>
-      <div class="nav-links">
-        <a href="#features">Features</a>
-        <a href="#connect">Connect</a>
-        <a href="#ui">Mission Control</a>
-        <a href="https://github.com/zoetsekas/agent-comm-hub">GitHub</a>
+      <div class="nav-right">
+        <div class="nav-links">
+          <a href="#features">Features</a>
+          <a href="#connect">Connect</a>
+          <a href="#ui">Mission Control</a>
+          <a href="https://github.com/zoetsekas/agent-comm-hub">GitHub</a>
+        </div>
+        <select id="theme-select" class="theme-select" aria-label="Theme">
+          <option value="system">System</option>
+          <option value="light">Light</option>
+          <option value="dark">Dark</option>
+        </select>
       </div>
     </div>
   </nav>
@@ -288,6 +340,18 @@ make docker-up
   </footer>
 
   <script>
+    (function initTheme() {
+      const select = document.getElementById('theme-select');
+      const saved = localStorage.getItem('hub_docs_theme') || 'system';
+      document.documentElement.setAttribute('data-theme', saved);
+      select.value = saved;
+      select.addEventListener('change', (e) => {
+        const val = e.target.value;
+        document.documentElement.setAttribute('data-theme', val);
+        localStorage.setItem('hub_docs_theme', val);
+      });
+    })();
+
     function showTab(id, btn) {
       document.querySelectorAll('.tab-panel').forEach(p => p.classList.remove('active'));
       document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
