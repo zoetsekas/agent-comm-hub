@@ -177,9 +177,55 @@
       border-radius: 14px;
       overflow: hidden;
     }
-    .shot-card img { width: 100%; display: block; border-bottom: 1px solid var(--border); }
+    .shot-card img { width: 100%; display: block; border-bottom: 1px solid var(--border); cursor: zoom-in; transition: opacity 0.15s ease; }
+    .shot-card img:hover { opacity: 0.92; }
     .shot-cap { padding: 14px 18px; font-size: 0.9rem; color: var(--muted); }
     .shot-cap strong { color: var(--heading); display: block; margin-bottom: 2px; }
+
+    /* Lightbox */
+    .lightbox {
+      display: none;
+      position: fixed;
+      inset: 0;
+      z-index: 100;
+      background: rgba(0, 0, 0, 0.85);
+      backdrop-filter: blur(6px);
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      cursor: zoom-out;
+    }
+    .lightbox.open { display: flex; }
+    .lightbox-inner {
+      max-width: 95vw;
+      max-height: 92vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 10px;
+      cursor: default;
+    }
+    .lightbox-inner img {
+      max-width: 100%;
+      max-height: 85vh;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      box-shadow: 0 20px 60px rgba(0, 0, 0, 0.6);
+    }
+    .lightbox-caption { color: #e5e7eb; font-size: 0.95rem; text-align: center; }
+    .lightbox-close {
+      position: fixed;
+      top: 18px;
+      right: 24px;
+      background: rgba(255, 255, 255, 0.12);
+      color: #fff;
+      border: 1px solid rgba(255, 255, 255, 0.25);
+      border-radius: 8px;
+      padding: 6px 12px;
+      font-size: 1rem;
+      cursor: pointer;
+    }
+    .lightbox-close:hover { background: rgba(255, 255, 255, 0.22); }
 
     footer {
       border-top: 1px solid var(--border);
@@ -339,6 +385,14 @@ make docker-up
     </div>
   </footer>
 
+  <div id="lightbox" class="lightbox" role="dialog" aria-modal="true" aria-label="Image preview">
+    <button id="lightbox-close" class="lightbox-close" aria-label="Close">✕</button>
+    <div class="lightbox-inner" onclick="event.stopPropagation()">
+      <img id="lightbox-img" src="" alt="" />
+      <div id="lightbox-caption" class="lightbox-caption"></div>
+    </div>
+  </div>
+
   <script>
     (function initTheme() {
       const select = document.getElementById('theme-select');
@@ -358,6 +412,25 @@ make docker-up
       document.getElementById('tab-' + id).classList.add('active');
       btn.classList.add('active');
     }
+
+    (function initLightbox() {
+      const lb = document.getElementById('lightbox');
+      const lbImg = document.getElementById('lightbox-img');
+      const lbCap = document.getElementById('lightbox-caption');
+      const close = () => lb.classList.remove('open');
+
+      document.querySelectorAll('.shot-card img').forEach(img => {
+        img.addEventListener('click', () => {
+          lbImg.src = img.src;
+          lbImg.alt = img.alt;
+          lbCap.textContent = img.alt || '';
+          lb.classList.add('open');
+        });
+      });
+      lb.addEventListener('click', close);
+      document.getElementById('lightbox-close').addEventListener('click', close);
+      document.addEventListener('keydown', (e) => { if (e.key === 'Escape') close(); });
+    })();
   </script>
 </body>
 </html>
