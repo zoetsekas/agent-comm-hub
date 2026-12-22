@@ -3,7 +3,7 @@ services:
     build: .
     container_name: agent-comm-hub
     ports:
-      - "${HUB_HOST_PORT:-8000}:8000"
+      - "${HUB_HOST_PORT:-8765}:8000"
     volumes:
       - agent_hub_data:/data
     environment:
