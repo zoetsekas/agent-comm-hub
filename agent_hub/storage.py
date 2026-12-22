@@ -91,6 +91,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     capabilities_json TEXT NOT NULL DEFAULT '[]',
     status TEXT NOT NULL DEFAULT 'online',
     last_read_seq INTEGER NOT NULL DEFAULT 0,
+    single_room_only INTEGER NOT NULL DEFAULT 0,
     metadata_json TEXT NOT NULL DEFAULT '{}',
     profile_json TEXT NOT NULL DEFAULT '{}',
     last_seen_at TEXT NOT NULL,
@@ -371,6 +372,10 @@ class HubStorage:
             await conn.execute(
                 "ALTER TABLE sessions ADD COLUMN profile_json TEXT NOT NULL DEFAULT '{}'"
             )
+        if "single_room_only" not in session_cols:
+            await conn.execute(
+                "ALTER TABLE sessions ADD COLUMN single_room_only INTEGER NOT NULL DEFAULT 0"
+            )
 
         cursor = await conn.execute("PRAGMA table_info(messages)")
         rows = await cursor.fetchall()
@@ -526,6 +531,7 @@ class HubStorage:
             role=row["role"],
             capabilities=capabilities,
             status=row["status"],
+            single_room_only=bool(row["single_room_only"]) if "single_room_only" in keys else False,
             last_read_seq=int(row["last_read_seq"]),
             metadata=json.loads(row["metadata_json"]),
             profile=profile,
@@ -850,8 +856,17 @@ class HubStorage:
         project_id: str,
         session_id: str,
         rooms: list[str],
+        single_room_only: bool = False,
     ) -> None:
-        ordered_rooms = list(dict.fromkeys(["general", *rooms]))
+        if single_room_only:
+            target_room = rooms[-1] if rooms else "general"
+            ordered_rooms = [target_room]
+            await conn.execute(
+                "DELETE FROM channel_members WHERE project_id = ? AND session_id = ?",
+                (project_id, session_id),
+            )
+        else:
+            ordered_rooms = list(dict.fromkeys(["general", *rooms]))
         now = utc_now_iso()
         for room_name in ordered_rooms:
             channel_id, _ = await self._ensure_channel_id(conn, project_id, room_name)
@@ -880,7 +895,7 @@ class HubStorage:
             project_slug = str(project_row["slug"])
 
             cursor = await conn.execute(
-                "SELECT id FROM sessions WHERE id = ? AND project_id = ? LIMIT 1",
+                "SELECT id, single_room_only FROM sessions WHERE id = ? AND project_id = ? LIMIT 1",
                 (session_id, project_id),
             )
             sess_row = await cursor.fetchone()
@@ -891,6 +906,11 @@ class HubStorage:
                 )
 
             channel_id, _ = await self._ensure_channel_id(conn, project_id, normalized_channel)
+            if bool(sess_row["single_room_only"]):
+                await conn.execute(
+                    "DELETE FROM channel_members WHERE project_id = ? AND session_id = ? AND channel_id != ?",
+                    (project_id, session_id, channel_id),
+                )
             await conn.execute(
                 """
                 INSERT OR IGNORE INTO channel_members (channel_id, project_id, session_id, joined_at)
@@ -1126,8 +1146,16 @@ class HubStorage:
                             existing_row["id"],
                         ),
                     )
+                    await conn.execute(
+                        "UPDATE sessions SET single_room_only = ? WHERE id = ?",
+                        (1 if payload.single_room_only else 0, existing_row["id"]),
+                    )
                     await self._add_session_to_rooms(
-                        conn, project_id, str(existing_row["id"]), payload.rooms
+                        conn,
+                        project_id,
+                        str(existing_row["id"]),
+                        payload.rooms,
+                        single_room_only=payload.single_room_only,
                     )
                     await conn.commit()
                 except sqlite3.IntegrityError as exc:
@@ -1151,10 +1179,10 @@ class HubStorage:
                     """
                     INSERT INTO sessions (
                         id, project_id, name, harness, harness_session_id,
-                        role, capabilities_json, status, last_read_seq,
+                        role, capabilities_json, status, single_room_only, last_read_seq,
                         metadata_json, profile_json, last_seen_at, created_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, 'online', 0, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 'online', ?, 0, ?, ?, ?, ?)
                     """,
                     (
                         session_id,
@@ -1164,6 +1192,7 @@ class HubStorage:
                         payload.harness_session_id,
                         payload.role,
                         capabilities_json,
+                        1 if payload.single_room_only else 0,
                         metadata_json,
                         profile_json,
                         now,
@@ -1171,7 +1200,11 @@ class HubStorage:
                     ),
                 )
                 await self._add_session_to_rooms(
-                    conn, project_id, session_id, payload.rooms
+                    conn,
+                    project_id,
+                    session_id,
+                    payload.rooms,
+                    single_room_only=payload.single_room_only,
                 )
                 await conn.commit()
             except sqlite3.IntegrityError as exc:

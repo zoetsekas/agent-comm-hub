@@ -104,6 +104,7 @@ def create_mcp_server(service: HubService) -> MCPServer:
         role: str = "",
         capabilities: list[str] | None = None,
         rooms: list[str] | None = None,
+        single_room_only: bool = False,
         profile: dict[str, Any] | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
@@ -118,6 +119,7 @@ def create_mcp_server(service: HubService) -> MCPServer:
                 role=role,
                 capabilities=capabilities or [],
                 rooms=rooms or [],
+                single_room_only=single_room_only,
                 profile=CapabilityCard(**profile) if profile is not None else None,
                 metadata=metadata or {},
             ),

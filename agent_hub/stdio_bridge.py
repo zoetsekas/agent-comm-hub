@@ -190,6 +190,7 @@ def create_stdio_bridge(
         role: str = "",
         capabilities: list[str] | None = None,
         rooms: list[str] | None = None,
+        single_room_only: bool = False,
         profile: dict[str, Any] | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
@@ -200,6 +201,7 @@ def create_stdio_bridge(
             "role": role,
             "capabilities": capabilities or [],
             "rooms": rooms or [],
+            "single_room_only": single_room_only,
             "metadata": metadata or {},
         }
         if harness_session_id is not None:

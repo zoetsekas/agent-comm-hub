@@ -734,3 +734,50 @@ async def test_v2_mcp_and_stdio_bridge_rooms_groups_files(
     )
     assert len(b2_inbox["messages"]) == 1
     assert b2_inbox["messages"][0]["attachments"][0]["sha256"] == bin_up["sha256"]
+
+
+async def test_v2_single_room_only_exclusivity(hub_service) -> None:
+    """Sessions with single_room_only=True belong to at most one room at a time."""
+    from agent_hub.models import MessageSend, ProjectCreate, SessionRegister
+
+    await hub_service.create_project(ProjectCreate(name="Single Room Lab", slug="single-room-lab"))
+    solo = await hub_service.register_session(
+        "single-room-lab",
+        SessionRegister(
+            name="solo-agent",
+            harness="antigravity",
+            rooms=["room-a"],
+            single_room_only=True,
+        ),
+    )
+    assert solo.single_room_only is True
+
+    # Should be in room-a, NOT in general
+    general_members = await hub_service.list_room_members("single-room-lab", "general")
+    room_a_members = await hub_service.list_room_members("single-room-lab", "room-a")
+    assert all(m.id != solo.id for m in general_members)
+    assert [m.id for m in room_a_members] == [solo.id]
+
+    # Joining room-b atomically removes solo-agent from room-a
+    await hub_service.join_room("single-room-lab", "room-b", solo.id)
+    room_a_after = await hub_service.list_room_members("single-room-lab", "room-a")
+    room_b_after = await hub_service.list_room_members("single-room-lab", "room-b")
+    assert all(m.id != solo.id for m in room_a_after)
+    assert [m.id for m in room_b_after] == [solo.id]
+
+    # Broadcasts in room-a no longer reach solo-agent
+    sender = await hub_service.register_session(
+        "single-room-lab",
+        SessionRegister(name="broadcaster", harness="claude-code", rooms=["room-a"]),
+    )
+    await hub_service.send_message(
+        "single-room-lab",
+        MessageSend(
+            sender_session_id=sender.id,
+            channel_name="room-a",
+            message_type="broadcast",
+            content="Only for room-a",
+        ),
+    )
+    inbox = await hub_service.fetch_inbox(solo.id, mark_read=True)
+    assert inbox.messages == []

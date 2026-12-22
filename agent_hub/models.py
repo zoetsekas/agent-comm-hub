@@ -550,6 +550,7 @@ class SessionRegister(BaseModel):
     role: str = ""
     capabilities: list[str] = Field(default_factory=list)
     rooms: list[str] = Field(default_factory=list)
+    single_room_only: bool = False
     metadata: dict[str, Any] = Field(default_factory=dict)
     profile: CapabilityCard | None = None
 
@@ -604,6 +605,7 @@ class AgentSession(BaseModel):
     role: str = ""
     capabilities: list[str] = Field(default_factory=list)
     status: SessionStatus = "online"
+    single_room_only: bool = False
     last_read_seq: int = 0
     metadata: dict[str, Any] = Field(default_factory=dict)
     profile: CapabilityCard = Field(default_factory=CapabilityCard)
