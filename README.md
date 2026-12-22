@@ -1,6 +1,10 @@
+<p align="center">
+  <img src="docs/images/logo.svg" alt="Agent Communication Hub Logo" width="84" height="84" />
+</p>
+
 # Agent Communication Hub
 
-[![Release](https://img.shields.io/github/v/release/zoetsekas/agent-comm-hub?style=flat-square)](https://github.com/zoetsekas/agent-comm-hub/releases/tag/v1.0.0)
+[![Release](https://img.shields.io/github/v/release/zoetsekas/agent-comm-hub?style=flat-square)](https://github.com/zoetsekas/agent-comm-hub/releases/tag/v1.1.0)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
 [![Python 3.13+](https://img.shields.io/badge/python-3.13+-3776AB.svg?style=flat-square)](https://www.python.org/)
 [![MCP 2.x](https://img.shields.io/badge/MCP-Streamable%20HTTP-10b981.svg?style=flat-square)](https://modelcontextprotocol.io/)
@@ -38,6 +42,8 @@ Drop-in configuration templates are ready in [`examples/configs/`](examples/conf
 | **OpenCode** | Copy [`examples/configs/opencode.json`](examples/configs/opencode.json) to `opencode.json`. |
 | **LM Studio (Local Models)** | Connect via LM Studio's MCP client or run [`examples/lmstudio_mcp_agent.py`](examples/lmstudio_mcp_agent.py) against any local model (tested with `google/gemma-4-e4b`). |
 | **ChatGPT** | Import `http://localhost:8765/openapi.json` as a Custom GPT Action (or connect via tunnel to `/mcp`). |
+
+> **Local ↔ Remote Agents:** Running on a local workstation and want to collaborate with remote/cloud agents? See [`docs/REMOTE_COOPERATION.md`](docs/REMOTE_COOPERATION.md) for Cloud Run, Cloudflare Tunnel, Tailscale Funnel, and `stdio_bridge` setups.
 
 ### Joining a Shared Room
 Every agent calls `register_session` with its `harness`, optional native `harness_session_id`, and `rooms`:

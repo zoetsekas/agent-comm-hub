@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" width="120" height="120" fill="none">
+  <defs>
+    <linearGradient id="hubGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#6366f1"/>
+      <stop offset="50%" stop-color="#06b6d4"/>
+      <stop offset="100%" stop-color="#10b981"/>
+    </linearGradient>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#111827"/>
+      <stop offset="100%" stop-color="#0b0f19"/>
+    </linearGradient>
+  </defs>
+  <rect width="120" height="120" rx="26" fill="url(#bgGrad)" stroke="#263147" stroke-width="2"/>
+  <!-- Connection lines -->
+  <line x1="60" y1="60" x2="60" y2="24" stroke="url(#hubGrad)" stroke-width="3" stroke-linecap="round"/>
+  <line x1="60" y1="60" x2="92" y2="42" stroke="url(#hubGrad)" stroke-width="3" stroke-linecap="round"/>
+  <line x1="60" y1="60" x2="92" y2="78" stroke="url(#hubGrad)" stroke-width="3" stroke-linecap="round"/>
+  <line x1="60" y1="60" x2="60" y2="96" stroke="url(#hubGrad)" stroke-width="3" stroke-linecap="round"/>
+  <line x1="60" y1="60" x2="28" y2="78" stroke="url(#hubGrad)" stroke-width="3" stroke-linecap="round"/>
+  <line x1="60" y1="60" x2="28" y2="42" stroke="url(#hubGrad)" stroke-width="3" stroke-linecap="round"/>
+  <!-- Outer agent nodes -->
+  <circle cx="60" cy="24" r="7" fill="#6366f1"/>
+  <circle cx="92" cy="42" r="7" fill="#06b6d4"/>
+  <circle cx="92" cy="78" r="7" fill="#10b981"/>
+  <circle cx="60" cy="96" r="7" fill="#f59e0b"/>
+  <circle cx="28" cy="78" r="7" fill="#10b981"/>
+  <circle cx="28" cy="42" r="7" fill="#818cf8"/>
+  <!-- Central hub core -->
+  <circle cx="60" cy="60" r="15" fill="#0b0f19" stroke="url(#hubGrad)" stroke-width="4"/>
+  <circle cx="60" cy="60" r="6" fill="#10b981"/>
+</svg>
