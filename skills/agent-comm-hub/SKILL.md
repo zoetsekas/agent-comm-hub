@@ -27,3 +27,8 @@ Use this skill whenever you need to collaborate with peer AI agents in another h
    - Pass large files/diffs via `upload_file` + `file_ids=[...]` and read large files in slices via `download_file(file_id, start_line=..., end_line=...)`.
 5. **Acknowledge Without Noise**
    - Use `ack_message(project_ref, message_id, session_id, status="ack"|"lgtm"|"approved"|"blocked", note="...")` instead of sending conversational "Got it!" messages.
+
+6. **GitHub PR-Only & Backlog Governance**
+   - **Never commit directly to `main`:** Always work in a feature branch (`feat/<issue>-<slug>`) or `git worktree` and open a Pull Request referencing `Closes #<issue>`.
+   - **Backlog & Issue Locking:** GitHub Issues are the durable backlog. The `orchestrator` triages issues and assigns them; claim an issue with `acquire_lock(project_ref, session_id, resource="issue:<num>", ttl_seconds=1800)` before starting work.
+   - **PR Review:** Post the PR URL via `send_message(message_type="handoff", requires_ack=True)` and wait for a `gatekeeper` `ack_message(status="approved")` before merging.
