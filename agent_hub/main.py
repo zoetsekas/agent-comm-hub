@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import time
+from collections import defaultdict, deque
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from http.cookies import SimpleCookie
@@ -17,7 +19,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.routing import Route
-from starlette.types import ASGIApp, Receive, Scope, Send
+from starlette.types import ASGIApp, Message as ASGIMessage, Receive, Scope, Send
 
 from agent_hub import __version__
 from agent_hub.api import is_api_key_valid, router as api_router, ws_router
@@ -27,6 +29,95 @@ from agent_hub.mcp_server import create_mcp_server
 from agent_hub.service import HubService
 
 logger = logging.getLogger(__name__)
+
+
+class _SecurityHeadersMiddleware:
+    """ASGI middleware injecting defensive HTTP security headers on all responses."""
+
+    _HEADERS = (
+        (b"x-content-type-options", b"nosniff"),
+        (b"x-frame-options", b"DENY"),
+        (b"referrer-policy", b"no-referrer"),
+    )
+
+    def __init__(self, app: ASGIApp) -> None:
+        self._app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self._app(scope, receive, send)
+            return
+
+        async def send_with_headers(message: ASGIMessage) -> None:
+            if message["type"] == "http.response.start":
+                headers = list(message.get("headers", []))
+                existing = {k.lower() for k, _ in headers}
+                for key, value in self._HEADERS:
+                    if key not in existing:
+                        headers.append((key, value))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await self._app(scope, receive, send_with_headers)
+
+
+class _SlidingWindowRateLimiterMiddleware:
+    """In-memory 60-second sliding-window rate limiter per ``(client_ip, path_prefix)``."""
+
+    _WINDOW_SECONDS = 60.0
+
+    def __init__(self, app: ASGIApp, *, rpm: int) -> None:
+        self._app = app
+        self._rpm = rpm
+        self._buckets: dict[tuple[str, str], deque[float]] = defaultdict(deque)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or self._rpm <= 0:
+            await self._app(scope, receive, send)
+            return
+
+        path = scope.get("path", "")
+        if path == "/api/v1/health":
+            await self._app(scope, receive, send)
+            return
+
+        if path.startswith("/api/v1/"):
+            path_prefix = "/api/v1/"
+        elif path.startswith("/auth/"):
+            path_prefix = "/auth/"
+        else:
+            await self._app(scope, receive, send)
+            return
+
+        client = scope.get("client")
+        client_ip = str(client[0]) if client and len(client) > 0 and client[0] else "unknown"
+        now = time.monotonic()
+        cutoff = now - self._WINDOW_SECONDS
+
+        key = (client_ip, path_prefix)
+        bucket = self._buckets[key]
+        while bucket and bucket[0] <= cutoff:
+            bucket.popleft()
+
+        if len(bucket) >= self._rpm:
+            response = JSONResponse(
+                status_code=429,
+                content={"detail": "Too Many Requests"},
+                headers={"Retry-After": "60"},
+            )
+            await response(scope, receive, send)
+            return
+
+        bucket.append(now)
+        if len(self._buckets) > 10000:
+            stale_keys = [
+                k for k, timestamps in self._buckets.items()
+                if not timestamps or timestamps[-1] <= cutoff
+            ]
+            for stale_key in stale_keys:
+                del self._buckets[stale_key]
+
+        await self._app(scope, receive, send)
 
 
 class _MCPMountAdapter:
@@ -141,13 +232,19 @@ def create_app(settings: HubSettings | None = None) -> FastAPI:
     app.state.service = service
     app.state.mcp_server = mcp_server
 
+    if resolved_settings.rate_limit_rpm > 0:
+        app.add_middleware(
+            _SlidingWindowRateLimiterMiddleware,
+            rpm=resolved_settings.rate_limit_rpm,
+        )
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
+        allow_origins=resolved_settings.cors_origins,
         allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],
     )
+    app.add_middleware(_SecurityHeadersMiddleware)
 
     app.include_router(auth_router)
     app.include_router(api_router)

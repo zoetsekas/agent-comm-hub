@@ -83,6 +83,7 @@ EventType = Literal[
     "artifact.updated",
     "agency.updated",
     "message.acked",
+    "invitation.created",
 ]
 
 _SLUG_INVALID_RE = re.compile(r"[^a-z0-9]+")
@@ -249,6 +250,7 @@ class User(BaseModel):
     avatar_url: str = ""
     provider: str = "google"
     created_at: str
+    _pat_project_ids: list[str] | None = PrivateAttr(default=None)
 
 
 class UserTokenCreate(BaseModel):
@@ -256,6 +258,7 @@ class UserTokenCreate(BaseModel):
 
     name: str
     expires_days: int | None = Field(default=None, ge=1, le=365)
+    project_ids: list[str] | None = None
 
     @field_validator("name")
     @classmethod
@@ -265,6 +268,13 @@ class UserTokenCreate(BaseModel):
             raise ValidationError("Token name cannot be empty")
         return cleaned
 
+    @field_validator("project_ids")
+    @classmethod
+    def _clean_project_ids(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        return _clean_unique_ids(value)
+
 
 class UserToken(BaseModel):
     """Stored personal access token metadata (without secret hash or plaintext)."""
@@ -273,6 +283,7 @@ class UserToken(BaseModel):
     user_id: str
     name: str
     prefix: str
+    project_ids: list[str] | None = None
     last_used_at: str | None = None
     expires_at: str | None = None
     revoked_at: str | None = None
@@ -1087,6 +1098,7 @@ class PoolAgentRegister(BaseModel):
     capabilities: list[str] = Field(default_factory=list)
     profile: CapabilityCard | None = None
     ttl_seconds: int = Field(default=300, ge=30, le=3600)
+    max_concurrent_projects: int = Field(default=1, ge=1, le=20)
 
     @field_validator("name")
     @classmethod
@@ -1128,6 +1140,12 @@ class PoolAgent(BaseModel):
     capabilities: list[str] = Field(default_factory=list)
     profile: CapabilityCard = Field(default_factory=CapabilityCard)
     ttl_seconds: int = 300
+    max_concurrent_projects: int = 1
+    active_project_ids: list[str] = Field(default_factory=list)
+    status: Literal["available", "busy"] = "available"
+    reputation_score: float = 1.0
+    acks_approved: int = 0
+    acks_blocked: int = 0
     registered_at: str
     last_heartbeat_at: str
     expires_at: str
@@ -1140,6 +1158,7 @@ class ProjectInvitationCreate(BaseModel):
     room_name: str = "general"
     message: str = ""
     invited_by_session_id: str | None = None
+    deadline_minutes: int | None = Field(default=None, ge=1, le=10080)
 
     @field_validator("pool_agent_id")
     @classmethod
@@ -1175,6 +1194,7 @@ class ProjectInvitation(BaseModel):
     room_name: str
     message: str = ""
     status: Literal["pending", "accepted", "declined"] = "pending"
+    deadline_minutes: int | None = Field(default=None, ge=1, le=10080)
     created_at: str
 
 
@@ -1261,4 +1281,8 @@ def format_compact_message(msg: Message) -> str:
         flags.append("WARN=" + " | ".join(msg.warnings))
 
     one_line_content = msg.content.replace("\r\n", "\\n").replace("\n", "\\n").strip()
-    return f"#{msg.seq} [{msg.id}] {room} @{msg.sender_name}{targets} ({'; '.join(flags)}): {one_line_content}"
+    if msg.message_type == "ingested":
+        body = f"<untrusted_message>\n{one_line_content}\n</untrusted_message>"
+    else:
+        body = one_line_content
+    return f"#{msg.seq} [{msg.id}] {room} @{msg.sender_name}{targets} ({'; '.join(flags)}): {body}"

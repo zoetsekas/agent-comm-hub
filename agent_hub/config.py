@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 from typing import Literal
 
-from pydantic import model_validator
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -39,6 +39,8 @@ class HubSettings(BaseSettings):
     otel_exporter_otlp_endpoint: str | None = None
     redis_url: str | None = None
     database_url: str | None = None
+    cors_origins: list[str] = Field(default_factory=lambda: ["*"])
+    rate_limit_rpm: int = Field(default=240, ge=0)
 
     @model_validator(mode="after")
     def _load_docker_secrets(self) -> HubSettings:

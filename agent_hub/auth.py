@@ -165,6 +165,7 @@ async def get_current_user(
 ) -> User | None:
     """Authenticate current user in ``google_oauth`` mode; return ``None`` in other modes."""
     if settings.auth_mode != "google_oauth":
+        request.state.pat_project_ids = None
         return None
 
     user = await authenticate_oauth_request(
@@ -181,6 +182,7 @@ async def get_current_user(
             detail="Authentication required",
             headers={"WWW-Authenticate": "Bearer"},
         )
+    request.state.pat_project_ids = getattr(user, "_pat_project_ids", None)
     return user
 
 
@@ -399,6 +401,7 @@ async def create_token(
             current_user.id,
             payload.name,
             expires_days=payload.expires_days,
+            project_ids=payload.project_ids,
         )
     except NotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc

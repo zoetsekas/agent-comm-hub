@@ -9,7 +9,7 @@ import logging
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from agent_hub.broker import EventBroker, RedisEventBroker
 from agent_hub.config import HubSettings
@@ -93,6 +93,7 @@ class HubService:
         self._locks: dict[tuple[str, str], tuple[ResourceLock, float]] = {}
         self._pool_agents: dict[str, tuple[PoolAgent, float]] = {}
         self._invitations: dict[str, ProjectInvitation] = {}
+        self._session_to_pool: dict[str, str] = {}
 
     async def startup(self) -> None:
         """Prepare storage directories and initialize the database backend."""
@@ -219,6 +220,26 @@ class HubService:
             )
 
         channel = await self.storage.leave_room(project_ref, channel_name, session_id)
+        pool_agent_id = self._session_to_pool.get(session_id)
+        if pool_agent_id is not None:
+            self._prune_expired_pool_agents()
+            entry = self._pool_agents.get(pool_agent_id)
+            if entry is not None:
+                pool_agent, expiry = entry
+                updated_projects = [
+                    pid for pid in pool_agent.active_project_ids if pid != project.id
+                ]
+                self._pool_agents[pool_agent_id] = (
+                    pool_agent.model_copy(
+                        update={
+                            "active_project_ids": updated_projects,
+                            "status": self._pool_status_for(
+                                updated_projects, pool_agent.max_concurrent_projects
+                            ),
+                        }
+                    ),
+                    expiry,
+                )
         self.broker.publish(
             HubEvent(
                 event_type="channel.updated",
@@ -693,6 +714,22 @@ class HubService:
         """Discover and rank peer agents matching capability, budget, and agency criteria."""
         return await self.storage.discover_agents(project_ref, query)
 
+    async def _find_message_by_id(self, project_id: str, message_id: str) -> Message | None:
+        """Locate a persisted message by ID within a project."""
+        since_seq = 0
+        while True:
+            batch = await self.storage.list_messages(
+                project_ref=project_id,
+                since_seq=since_seq,
+                limit=1000,
+            )
+            for msg in batch:
+                if msg.id == message_id:
+                    return msg
+            if len(batch) < 1000:
+                return None
+            since_seq = batch[-1].seq
+
     async def ack_message(
         self,
         project_ref: str,
@@ -702,6 +739,38 @@ class HubService:
         """Record a micro-receipt acknowledgment on a message and publish ``message.acked``."""
         ack = await self.storage.ack_message(project_ref, message_id, payload)
         project = await self.storage.resolve_project(project_ref)
+        if payload.status in ("approved", "lgtm", "blocked") and self._session_to_pool:
+            msg = await self._find_message_by_id(project.id, ack.message_id)
+            target_session_id = msg.sender_session_id if msg is not None else None
+            pool_agent_id = (
+                self._session_to_pool.get(target_session_id)
+                if target_session_id is not None
+                else None
+            )
+            if pool_agent_id is not None:
+                self._prune_expired_pool_agents()
+                entry = self._pool_agents.get(pool_agent_id)
+                if entry is not None:
+                    pool_agent, expiry = entry
+                    acks_approved = pool_agent.acks_approved + (
+                        1 if payload.status in ("approved", "lgtm") else 0
+                    )
+                    acks_blocked = pool_agent.acks_blocked + (
+                        1 if payload.status == "blocked" else 0
+                    )
+                    reputation_score = (1 + acks_approved) / (
+                        1 + acks_approved + acks_blocked
+                    )
+                    self._pool_agents[pool_agent_id] = (
+                        pool_agent.model_copy(
+                            update={
+                                "acks_approved": acks_approved,
+                                "acks_blocked": acks_blocked,
+                                "reputation_score": reputation_score,
+                            }
+                        ),
+                        expiry,
+                    )
         self.broker.publish(
             HubEvent(
                 event_type="message.acked",
@@ -825,12 +894,19 @@ class HubService:
         user_id: str,
         name: str,
         expires_days: int | None = None,
+        project_ids: list[str] | None = None,
     ) -> UserTokenCreated:
         """Create a personal access token (PAT) for a user."""
         created = await self.storage.create_user_token(
             user_id=user_id,
             name=name,
             expires_days=expires_days,
+            project_ids=project_ids,
+        )
+        scope_detail = (
+            f"; project_ids={','.join(created.token.project_ids)}"
+            if created.token.project_ids is not None
+            else ""
         )
         await self.record_audit_event(
             project_id=None,
@@ -838,7 +914,7 @@ class HubService:
             actor_session_id=None,
             action="token.created",
             target=created.token.id,
-            detail=f"name={created.token.name}; prefix={created.token.prefix}",
+            detail=f"name={created.token.name}; prefix={created.token.prefix}{scope_detail}",
         )
         return created
 
@@ -926,16 +1002,29 @@ class HubService:
         """List projects belonging to a user."""
         return await self.storage.list_projects_for_user(user_id)
 
+    @staticmethod
+    def _pool_status_for(
+        active_project_ids: list[str],
+        max_concurrent_projects: int,
+    ) -> Literal["available", "busy"]:
+        return "busy" if len(active_project_ids) >= max_concurrent_projects else "available"
+
     def _prune_expired_pool_agents(self, now_mono: float | None = None) -> None:
         """Remove expired in-memory global pool agents lazily."""
         current = time.monotonic() if now_mono is None else now_mono
-        expired_ids = [
+        expired_ids = {
             agent_id
             for agent_id, (_agent, expiry) in self._pool_agents.items()
             if expiry <= current
-        ]
+        }
         for agent_id in expired_ids:
             del self._pool_agents[agent_id]
+        if expired_ids:
+            stale_sessions = [
+                sid for sid, pid in self._session_to_pool.items() if pid in expired_ids
+            ]
+            for sid in stale_sessions:
+                del self._session_to_pool[sid]
 
     async def register_pool_agent(self, payload: PoolAgentRegister) -> PoolAgent:
         """Register or refresh an available agent in the global TTL discovery pool."""
@@ -949,7 +1038,7 @@ class HubService:
         ).isoformat().replace("+00:00", "Z")
 
         existing_id: str | None = None
-        existing_registered_at: str | None = None
+        existing_agent_obj: PoolAgent | None = None
         if payload.harness_session_id is not None:
             for agent_id, (existing_agent, _expiry) in self._pool_agents.items():
                 if (
@@ -957,11 +1046,19 @@ class HubService:
                     and existing_agent.harness_session_id == payload.harness_session_id
                 ):
                     existing_id = agent_id
-                    existing_registered_at = existing_agent.registered_at
+                    existing_agent_obj = existing_agent
                     break
 
         pool_agent_id = existing_id or generate_id("agt_pool")
-        registered_at = existing_registered_at or now_iso
+        registered_at = existing_agent_obj.registered_at if existing_agent_obj else now_iso
+        active_project_ids = (
+            list(existing_agent_obj.active_project_ids) if existing_agent_obj else []
+        )
+        reputation_score = (
+            existing_agent_obj.reputation_score if existing_agent_obj else 1.0
+        )
+        acks_approved = existing_agent_obj.acks_approved if existing_agent_obj else 0
+        acks_blocked = existing_agent_obj.acks_blocked if existing_agent_obj else 0
         profile = (
             payload.profile
             if payload.profile is not None
@@ -977,6 +1074,14 @@ class HubService:
             capabilities=list(payload.capabilities),
             profile=profile,
             ttl_seconds=payload.ttl_seconds,
+            max_concurrent_projects=payload.max_concurrent_projects,
+            active_project_ids=active_project_ids,
+            status=self._pool_status_for(
+                active_project_ids, payload.max_concurrent_projects
+            ),
+            reputation_score=reputation_score,
+            acks_approved=acks_approved,
+            acks_blocked=acks_blocked,
             registered_at=registered_at,
             last_heartbeat_at=now_iso,
             expires_at=expires_iso,
@@ -1019,12 +1124,19 @@ class HubService:
             raise ValidationError("pool_agent_id cannot be empty")
         self._prune_expired_pool_agents()
         removed = self._pool_agents.pop(clean_id, None) is not None
+        if removed:
+            stale_sessions = [
+                sid for sid, pid in self._session_to_pool.items() if pid == clean_id
+            ]
+            for sid in stale_sessions:
+                del self._session_to_pool[sid]
         return {"unregistered": removed, "pool_agent_id": clean_id}
 
     async def list_pool_agents(
         self,
         domain: str | None = None,
         modality: str | None = None,
+        include_busy: bool = False,
     ) -> list[PoolAgent]:
         """List active non-expired agents in the global discovery pool."""
         self._prune_expired_pool_agents()
@@ -1033,6 +1145,8 @@ class HubService:
 
         results: list[PoolAgent] = []
         for agent, _expiry in self._pool_agents.values():
+            if not include_busy and agent.status == "busy":
+                continue
             if domain_filter is not None:
                 agent_domains = set(agent.profile.domains) | {
                     cap.strip().lower() for cap in agent.capabilities if cap.strip()
@@ -1068,9 +1182,17 @@ class HubService:
             room_name=payload.room_name,
             message=payload.message,
             status="pending",
+            deadline_minutes=payload.deadline_minutes,
             created_at=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
         )
         self._invitations[invitation.id] = invitation
+        self.broker.publish(
+            HubEvent(
+                event_type="invitation.created",
+                project_id=project.id,
+                data=invitation.model_dump(),
+            )
+        )
         return invitation
 
     async def list_pool_invitations(self, pool_agent_id: str) -> list[ProjectInvitation]:
@@ -1082,6 +1204,38 @@ class HubService:
         return [
             inv for inv in self._invitations.values() if inv.pool_agent_id == clean_id
         ]
+
+    def _ensure_pool_capacity(self, pool_agent: PoolAgent, project_id: str) -> None:
+        if (
+            project_id not in pool_agent.active_project_ids
+            and len(pool_agent.active_project_ids) >= pool_agent.max_concurrent_projects
+        ):
+            raise ConflictError("Pool agent is at max_concurrent_projects capacity")
+
+    def _mark_pool_agent_joined(
+        self,
+        pool_agent_id: str,
+        project_id: str,
+        session_id: str,
+    ) -> None:
+        entry = self._pool_agents.get(pool_agent_id)
+        if entry is not None:
+            pool_agent, expiry = entry
+            updated_projects = list(pool_agent.active_project_ids)
+            if project_id not in updated_projects:
+                updated_projects.append(project_id)
+            self._pool_agents[pool_agent_id] = (
+                pool_agent.model_copy(
+                    update={
+                        "active_project_ids": updated_projects,
+                        "status": self._pool_status_for(
+                            updated_projects, pool_agent.max_concurrent_projects
+                        ),
+                    }
+                ),
+                expiry,
+            )
+        self._session_to_pool[session_id] = pool_agent_id
 
     async def accept_invitation(self, invitation_id: str) -> AgentSession:
         """Accept a project invitation and register the pool agent into the target room."""
@@ -1099,13 +1253,10 @@ class HubService:
                 f"Pool agent '{invitation.pool_agent_id}' not found or expired"
             )
         pool_agent, _expiry = entry
-
-        self._invitations[clean_id] = invitation.model_copy(
-            update={"status": "accepted"}
-        )
+        self._ensure_pool_capacity(pool_agent, invitation.project_id)
 
         rooms = [invitation.room_name] if invitation.room_name else ["general"]
-        return await self.register_session(
+        session = await self.register_session(
             invitation.project_id,
             SessionRegister(
                 name=pool_agent.name,
@@ -1121,6 +1272,11 @@ class HubService:
                 },
             ),
         )
+        self._invitations[clean_id] = invitation.model_copy(
+            update={"status": "accepted"}
+        )
+        self._mark_pool_agent_joined(pool_agent.id, invitation.project_id, session.id)
+        return session
 
     async def join_open_project(
         self,
@@ -1141,9 +1297,10 @@ class HubService:
         if entry is None:
             raise NotFoundError(f"Pool agent '{clean_pool_id}' not found or expired")
         pool_agent, _expiry = entry
+        self._ensure_pool_capacity(pool_agent, project.id)
 
         normalized_room = slugify(room_name) if room_name and room_name.strip() else "general"
-        return await self.register_session(
+        session = await self.register_session(
             project.id,
             SessionRegister(
                 name=pool_agent.name,
@@ -1159,3 +1316,5 @@ class HubService:
                 },
             ),
         )
+        self._mark_pool_agent_joined(pool_agent.id, project.id, session.id)
+        return session

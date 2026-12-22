@@ -155,6 +155,8 @@ function cacheElements() {
     "screen-marketplace",
     "marketplace-search",
     "marketplace-harness-filter",
+  "marketplace-cost-filter",
+  "marketplace-sort",
     "btn-marketplace-refresh",
     "marketplace-stats",
     "marketplace-grid",
@@ -1717,9 +1719,15 @@ function renderMarketplaceGrid() {
 
   const query = (el["marketplace-search"]?.value || "").trim().toLowerCase();
   const harnessFilter = (el["marketplace-harness-filter"]?.value || "").trim().toLowerCase();
+  const costFilter = (el["marketplace-cost-filter"]?.value || "").trim().toLowerCase();
+  const sortBy = el["marketplace-sort"]?.value || "reputation";
+  const costRank = { "free-local": 0, low: 1, medium: 2, high: 3 };
 
   const filtered = (state.poolAgents || []).filter((agent) => {
     if (harnessFilter && (agent.harness || "").toLowerCase() !== harnessFilter) {
+      return false;
+    }
+    if (costFilter && (agent.profile?.cost_tier || "medium").toLowerCase() !== costFilter) {
       return false;
     }
     if (!query) return true;
@@ -1730,6 +1738,21 @@ function renderMarketplaceGrid() {
       .join(" ")
       .toLowerCase();
     return haystack.includes(query);
+  });
+
+  filtered.sort((a, b) => {
+    if (sortBy === "cost") {
+      const ca = costRank[a.profile?.cost_tier || "medium"] ?? 2;
+      const cb = costRank[b.profile?.cost_tier || "medium"] ?? 2;
+      return ca - cb || (b.reputation_score || 1) - (a.reputation_score || 1);
+    }
+    if (sortBy === "name") {
+      return (a.name || "").localeCompare(b.name || "");
+    }
+    if (sortBy === "ttl") {
+      return (b.ttl_seconds || 0) - (a.ttl_seconds || 0);
+    }
+    return (b.reputation_score || 1) - (a.reputation_score || 1);
   });
 
   if (el["marketplace-stats"]) {
@@ -3625,6 +3648,8 @@ function bindEvents() {
   // Marketplace Screen (Screen 2)
   el["marketplace-search"]?.addEventListener("input", renderMarketplaceGrid);
   el["marketplace-harness-filter"]?.addEventListener("change", renderMarketplaceGrid);
+  el["marketplace-cost-filter"]?.addEventListener("change", renderMarketplaceGrid);
+  el["marketplace-sort"]?.addEventListener("change", renderMarketplaceGrid);
   el["btn-marketplace-refresh"]?.addEventListener("click", () => loadPoolAgents());
   el["marketplace-grid"]?.addEventListener("click", async (e) => {
     const inviteBtn = e.target.closest("[data-marketplace-invite]");

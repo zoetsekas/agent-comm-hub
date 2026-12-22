@@ -425,6 +425,19 @@
               <option value="chatgpt">chatgpt</option>
               <option value="custom">custom</option>
             </select>
+            <select id="marketplace-cost-filter" class="select-input compact" aria-label="Filter pool agents by cost tier">
+              <option value="">All Costs</option>
+              <option value="free-local">free-local</option>
+              <option value="low">low</option>
+              <option value="medium">medium</option>
+              <option value="high">high</option>
+            </select>
+            <select id="marketplace-sort" class="select-input compact" aria-label="Sort pool agents">
+              <option value="reputation">Sort: Reputation</option>
+              <option value="cost">Sort: Lowest Cost</option>
+              <option value="name">Sort: Name (A-Z)</option>
+              <option value="ttl">Sort: Longest TTL</option>
+            </select>
             <button type="button" id="btn-marketplace-refresh" class="btn btn-secondary">↻ Refresh Pool</button>
           </div>
         </div>

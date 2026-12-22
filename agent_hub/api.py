@@ -212,10 +212,21 @@ async def _require_project_role(
     project_id: str,
     current_user: User | None,
     allowed_roles: set[str],
+    request: Request | None = None,
 ) -> None:
-    """Enforce project-level RBAC when ``current_user`` is present."""
+    """Enforce project-level RBAC and PAT project scope when ``current_user`` is present."""
     if current_user is None:
         return
+    pat_project_ids = (
+        getattr(request.state, "pat_project_ids", None) if request is not None else None
+    )
+    if pat_project_ids is None:
+        pat_project_ids = getattr(current_user, "_pat_project_ids", None)
+    if pat_project_ids is not None and project_id not in pat_project_ids:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Token is not scoped for this project",
+        )
     role = await service.get_project_member_role(project_id, current_user.id)
     if role is None:
         raise HTTPException(
@@ -236,6 +247,7 @@ def require_project_role(allowed_roles: set[str]) -> Callable[..., Awaitable[Non
     """Return a FastAPI dependency enforcing ``allowed_roles`` on ``{project_ref}`` routes."""
 
     async def _dependency(
+        request: Request,
         project_ref: str,
         current_user: User | None = Depends(require_api_key),
         service: HubService = Depends(get_service),
@@ -244,7 +256,7 @@ def require_project_role(allowed_roles: set[str]) -> Callable[..., Awaitable[Non
         if settings.auth_mode != "google_oauth" or current_user is None:
             return
         project = await _call_service(service.get_project(project_ref))
-        await _require_project_role(service, project.id, current_user, allowed_roles)
+        await _require_project_role(service, project.id, current_user, allowed_roles, request=request)
 
     return _dependency
 
@@ -253,6 +265,7 @@ def require_session_project_role(allowed_roles: set[str]) -> Callable[..., Await
     """Return a FastAPI dependency enforcing ``allowed_roles`` on ``{session_id}`` routes."""
 
     async def _dependency(
+        request: Request,
         session_id: str,
         current_user: User | None = Depends(require_api_key),
         service: HubService = Depends(get_service),
@@ -261,12 +274,15 @@ def require_session_project_role(allowed_roles: set[str]) -> Callable[..., Await
         if settings.auth_mode != "google_oauth" or current_user is None:
             return
         session = await _call_service(service.get_session(session_id))
-        await _require_project_role(service, session.project_id, current_user, allowed_roles)
+        await _require_project_role(
+            service, session.project_id, current_user, allowed_roles, request=request
+        )
 
     return _dependency
 
 
 async def require_project_member(
+    request: Request,
     project_ref: str,
     current_user: User | None = Depends(require_api_key),
     service: HubService = Depends(get_service),
@@ -276,10 +292,11 @@ async def require_project_member(
     if settings.auth_mode != "google_oauth" or current_user is None:
         return
     project = await _call_service(service.get_project(project_ref))
-    await _require_project_role(service, project.id, current_user, ROLE_VIEWER)
+    await _require_project_role(service, project.id, current_user, ROLE_VIEWER, request=request)
 
 
 async def require_session_project_member(
+    request: Request,
     session_id: str,
     current_user: User | None = Depends(require_api_key),
     service: HubService = Depends(get_service),
@@ -289,10 +306,13 @@ async def require_session_project_member(
     if settings.auth_mode != "google_oauth" or current_user is None:
         return
     session = await _call_service(service.get_session(session_id))
-    await _require_project_role(service, session.project_id, current_user, ROLE_VIEWER)
+    await _require_project_role(
+        service, session.project_id, current_user, ROLE_VIEWER, request=request
+    )
 
 
 async def require_file_project_member(
+    request: Request,
     file_id: str,
     current_user: User | None = Depends(require_api_key),
     service: HubService = Depends(get_service),
@@ -302,10 +322,13 @@ async def require_file_project_member(
     if settings.auth_mode != "google_oauth" or current_user is None:
         return
     meta, _path = await _call_service(service.get_file(file_id))
-    await _require_project_role(service, meta.project_id, current_user, ROLE_VIEWER)
+    await _require_project_role(
+        service, meta.project_id, current_user, ROLE_VIEWER, request=request
+    )
 
 
 async def require_file_content_project_member(
+    request: Request,
     file_id: str,
     current_user: User | None = Depends(require_api_key_or_query),
     service: HubService = Depends(get_service),
@@ -315,7 +338,9 @@ async def require_file_content_project_member(
     if settings.auth_mode != "google_oauth" or current_user is None:
         return
     meta, _path = await _call_service(service.get_file(file_id))
-    await _require_project_role(service, meta.project_id, current_user, ROLE_VIEWER)
+    await _require_project_role(
+        service, meta.project_id, current_user, ROLE_VIEWER, request=request
+    )
 
 
 def _raise_http_error(exc: Exception) -> NoReturn:
@@ -347,6 +372,7 @@ async def health_check() -> dict[str, str]:
 
 @router.get("/projects", response_model=list[Project])
 async def list_projects(
+    request: Request,
     current_user: User | None = Depends(require_api_key),
     service: HubService = Depends(get_service),
     settings: HubSettings = Depends(get_settings),
@@ -354,7 +380,12 @@ async def list_projects(
     """List projects (scoped to user membership in ``google_oauth`` mode)."""
     if settings.auth_mode == "google_oauth":
         assert current_user is not None
-        return await _call_service(service.storage.list_projects_for_user(current_user.id))
+        projects = await _call_service(service.storage.list_projects_for_user(current_user.id))
+        pat_project_ids = getattr(request.state, "pat_project_ids", None)
+        if pat_project_ids is not None:
+            allowed = set(pat_project_ids)
+            projects = [proj for proj in projects if proj.id in allowed]
+        return projects
     return await _call_service(service.list_projects())
 
 
@@ -1067,10 +1098,17 @@ async def register_pool_agent(
 async def list_pool_agents(
     domain: str | None = Query(default=None),
     modality: str | None = Query(default=None),
+    include_busy: bool = Query(default=False),
     service: HubService = Depends(get_service),
 ) -> list[PoolAgent]:
     """List active non-expired agents in the global discovery pool."""
-    return await _call_service(service.list_pool_agents(domain=domain, modality=modality))
+    return await _call_service(
+        service.list_pool_agents(
+            domain=domain,
+            modality=modality,
+            include_busy=include_busy,
+        )
+    )
 
 
 @router.post(
@@ -1178,6 +1216,7 @@ async def get_file_content(
         media_type=meta.mime_type,
         filename=meta.filename,
         content_disposition_type="attachment" if download else "inline",
+        headers={"X-Content-Type-Options": "nosniff"},
     )
 
 
@@ -1226,6 +1265,10 @@ async def websocket_stream(
             return
 
         if settings.auth_mode == "google_oauth" and current_user is not None:
+            pat_project_ids = getattr(current_user, "_pat_project_ids", None)
+            if pat_project_ids is not None and project_id not in pat_project_ids:
+                await websocket.close(code=1008, reason="Forbidden")
+                return
             if not await service.storage.is_project_member(project_id, current_user.id):
                 await websocket.close(code=1008, reason="Forbidden")
                 return
@@ -1258,11 +1301,15 @@ async def websocket_stream(
                             project_id is None
                             and settings.auth_mode == "google_oauth"
                             and current_user is not None
-                            and not await service.storage.is_project_member(
-                                event.project_id, current_user.id
-                            )
                         ):
-                            continue
+                            pat_project_ids = getattr(current_user, "_pat_project_ids", None)
+                            if (
+                                pat_project_ids is not None
+                                and event.project_id not in pat_project_ids
+                            ) or not await service.storage.is_project_member(
+                                event.project_id, current_user.id
+                            ):
+                                continue
                         await _send_safe(event.model_dump())
                 except WebSocketDisconnect:
                     pass

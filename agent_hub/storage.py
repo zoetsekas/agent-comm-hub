@@ -276,6 +276,7 @@ CREATE TABLE IF NOT EXISTS user_tokens (
     name TEXT NOT NULL,
     prefix TEXT NOT NULL,
     token_hash TEXT NOT NULL UNIQUE,
+    project_ids_json TEXT,
     last_used_at TEXT,
     expires_at TEXT,
     revoked_at TEXT,
@@ -504,6 +505,15 @@ class HubStorage:
         if "encryption_alg" not in existing_cols:
             await conn.execute(
                 "ALTER TABLE messages ADD COLUMN encryption_alg TEXT"
+            )
+
+        cursor = await conn.execute("PRAGMA table_info(user_tokens)")
+        token_rows = await cursor.fetchall()
+        await cursor.close()
+        token_cols = {str(row["name"]) for row in token_rows}
+        if "project_ids_json" not in token_cols:
+            await conn.execute(
+                "ALTER TABLE user_tokens ADD COLUMN project_ids_json TEXT"
             )
 
         await conn.execute(
@@ -3291,11 +3301,15 @@ class HubStorage:
 
     @staticmethod
     def _row_to_user_token(row: aiosqlite.Row) -> UserToken:
+        keys = set(row.keys())
+        raw_project_ids = row["project_ids_json"] if "project_ids_json" in keys else None
+        project_ids = json.loads(raw_project_ids) if raw_project_ids is not None else None
         return UserToken(
             id=str(row["id"]),
             user_id=str(row["user_id"]),
             name=str(row["name"]),
             prefix=str(row["prefix"]),
+            project_ids=project_ids,
             last_used_at=row["last_used_at"],
             expires_at=row["expires_at"],
             revoked_at=row["revoked_at"],
@@ -3413,6 +3427,7 @@ class HubStorage:
         user_id: str,
         name: str,
         expires_days: int | None = None,
+        project_ids: list[str] | None = None,
     ) -> UserTokenCreated:
         """Mint a personal access token (``hub_pat_<32hex>``) and store its SHA-256 hash."""
         conn = self._require_conn()
@@ -3421,6 +3436,15 @@ class HubStorage:
             raise ValidationError("Token name cannot be empty")
         if expires_days is not None and (expires_days < 1 or expires_days > 365):
             raise ValidationError("expires_days must be between 1 and 365")
+
+        cleaned_project_ids: list[str] | None = None
+        if project_ids is not None:
+            cleaned_project_ids = list(
+                dict.fromkeys(item.strip() for item in project_ids if item and item.strip())
+            )
+        project_ids_json = (
+            json.dumps(cleaned_project_ids) if cleaned_project_ids is not None else None
+        )
 
         plaintext_token = f"hub_pat_{secrets.token_hex(16)}"
         prefix = plaintext_token[:16]
@@ -3444,12 +3468,21 @@ class HubStorage:
             await conn.execute(
                 """
                 INSERT INTO user_tokens (
-                    id, user_id, name, prefix, token_hash,
+                    id, user_id, name, prefix, token_hash, project_ids_json,
                     last_used_at, expires_at, revoked_at, created_at
                 )
-                VALUES (?, ?, ?, ?, ?, NULL, ?, NULL, ?)
+                VALUES (?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?)
                 """,
-                (token_id, user_id, clean_name, prefix, token_hash, expires_at, now),
+                (
+                    token_id,
+                    user_id,
+                    clean_name,
+                    prefix,
+                    token_hash,
+                    project_ids_json,
+                    expires_at,
+                    now,
+                ),
             )
             await conn.commit()
 
@@ -3458,6 +3491,7 @@ class HubStorage:
             user_id=user_id,
             name=clean_name,
             prefix=prefix,
+            project_ids=cleaned_project_ids,
             last_used_at=None,
             expires_at=expires_at,
             revoked_at=None,
@@ -3475,7 +3509,7 @@ class HubStorage:
 
         cursor = await conn.execute(
             """
-            SELECT t.id AS token_id, t.expires_at,
+            SELECT t.id AS token_id, t.expires_at, t.project_ids_json,
                    u.id, u.email, u.name, u.avatar_url, u.provider, u.created_at
             FROM user_tokens t
             JOIN users u ON u.id = t.user_id
@@ -3502,14 +3536,20 @@ class HubStorage:
             )
             await conn.commit()
 
-        return self._row_to_user(row)
+        user = self._row_to_user(row)
+        raw_project_ids = row["project_ids_json"]
+        user._pat_project_ids = (
+            json.loads(raw_project_ids) if raw_project_ids is not None else None
+        )
+        return user
 
     async def list_user_tokens(self, user_id: str) -> list[UserToken]:
         """List all personal access tokens belonging to a user."""
         conn = self._require_conn()
         cursor = await conn.execute(
             """
-            SELECT id, user_id, name, prefix, last_used_at, expires_at, revoked_at, created_at
+            SELECT id, user_id, name, prefix, project_ids_json,
+                   last_used_at, expires_at, revoked_at, created_at
             FROM user_tokens
             WHERE user_id = ?
             ORDER BY created_at DESC

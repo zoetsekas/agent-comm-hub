@@ -249,6 +249,7 @@ async def test_pool_invitations_accept_and_open_project_auto_join(
                 "harness_session_id": "oc-helper-99",
                 "role": "Helper",
                 "capabilities": ["testing"],
+                "max_concurrent_projects": 2,
                 "ttl_seconds": 300,
             },
         )
