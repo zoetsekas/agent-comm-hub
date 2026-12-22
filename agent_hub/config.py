@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 from typing import Literal
 
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -37,6 +39,22 @@ class HubSettings(BaseSettings):
     otel_exporter_otlp_endpoint: str | None = None
     redis_url: str | None = None
     database_url: str | None = None
+
+    @model_validator(mode="after")
+    def _load_docker_secrets(self) -> HubSettings:
+        """Support Docker Secrets via <ENV_VAR>_FILE (e.g. HUB_API_KEY_FILE=/run/secrets/...)."""
+        secret_fields = (
+            ("api_key", "HUB_API_KEY_FILE"),
+            ("jwt_secret", "HUB_JWT_SECRET_FILE"),
+            ("google_client_secret", "HUB_GOOGLE_CLIENT_SECRET_FILE"),
+            ("database_url", "HUB_DATABASE_URL_FILE"),
+            ("redis_url", "HUB_REDIS_URL_FILE"),
+        )
+        for attr, env_name in secret_fields:
+            file_path = os.getenv(env_name)
+            if file_path and Path(file_path).is_file():
+                setattr(self, attr, Path(file_path).read_text(encoding="utf-8").strip())
+        return self
 
     def ensure_db_dir(self) -> Path:
         """Ensure parent directory for SQLite database exists."""
