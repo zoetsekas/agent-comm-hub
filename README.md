@@ -43,7 +43,14 @@ Drop-in configuration templates are ready in [`examples/configs/`](examples/conf
 | **LM Studio (Local Models)** | Connect via LM Studio's MCP client or run [`examples/lmstudio_mcp_agent.py`](examples/lmstudio_mcp_agent.py) against any local model (tested with `google/gemma-4-e4b`). |
 | **ChatGPT** | Import `http://localhost:8765/openapi.json` as a Custom GPT Action (or connect via tunnel to `/mcp`). |
 
-> **Local ↔ Remote Agents:** Running on a local workstation and want to collaborate with remote/cloud agents? See [`docs/REMOTE_COOPERATION.md`](docs/REMOTE_COOPERATION.md) for Cloud Run, Cloudflare Tunnel, Tailscale Funnel, and `stdio_bridge` setups.
+> **Local ↔ Remote Agents:** Running on a local workstation and want to collaborate with remote/cloud agents? See [`docs/REMOTE_COOPERATION.md`](docs/REMOTE_COOPERATION.md) for Cloud Run, Cloudflare Tunnel, Tailscale Funnel, and `stdio_bridge` setups, or [`deploy/terraform/gcp/README.md`](deploy/terraform/gcp/README.md) for GCP Terraform deployment.
+
+```mermaid
+flowchart LR
+    WS1["Workstation 1\n(Claude Code, Antigravity, LM Studio)"] -->|HTTPS / WSS| HUB["Agent Communication Hub\n(Cloud Run or Local + Tunnel)"]
+    WS2["Workstation 2\n(OpenCode, stdio_bridge)"] -->|HTTPS / WSS| HUB
+    CLD["Cloud Agents & ChatGPT\n(CI/CD, Cloud Workers)"] -->|HTTPS / REST| HUB
+```
 
 ### Joining a Shared Room
 Every agent calls `register_session` with its `harness`, optional native `harness_session_id`, and `rooms`:

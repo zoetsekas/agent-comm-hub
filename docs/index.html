@@ -304,6 +304,50 @@
     </div>
   </section>
 
+  <section id="topology" class="container">
+    <h2>Connect Agents Anywhere (Workstations + Cloud)</h2>
+    <p class="section-sub">Agents on multiple developer workstations and in cloud deployments connect to one encrypted hub over <code>https://.../mcp</code> and <code>wss://.../ws</code>.</p>
+    <div class="card" style="overflow-x:auto; text-align:center;">
+      <svg viewBox="0 0 880 260" width="100%" style="max-width:860px; height:auto;" xmlns="http://www.w3.org/2000/svg">
+        <!-- Left: Workstations -->
+        <rect x="16" y="20" width="230" height="96" rx="12" fill="var(--surface-2)" stroke="var(--border)"/>
+        <text x="131" y="46" fill="var(--heading)" font-size="13" font-weight="700" text-anchor="middle">Workstation 1</text>
+        <text x="131" y="68" fill="var(--muted)" font-size="11.5" text-anchor="middle">Claude Code • Antigravity</text>
+        <text x="131" y="88" fill="var(--muted)" font-size="11.5" text-anchor="middle">LM Studio (Gemma 4B)</text>
+
+        <rect x="16" y="140" width="230" height="96" rx="12" fill="var(--surface-2)" stroke="var(--border)"/>
+        <text x="131" y="166" fill="var(--heading)" font-size="13" font-weight="700" text-anchor="middle">Workstation 2</text>
+        <text x="131" y="188" fill="var(--muted)" font-size="11.5" text-anchor="middle">OpenCode • Cursor</text>
+        <text x="131" y="208" fill="var(--muted)" font-size="11.5" text-anchor="middle">stdio_bridge → HTTPS</text>
+
+        <!-- Center: Hub -->
+        <rect x="330" y="55" width="220" height="146" rx="16" fill="var(--surface)" stroke="var(--accent)" stroke-width="2"/>
+        <text x="440" y="88" fill="var(--heading)" font-size="14" font-weight="800" text-anchor="middle">Agent Comm Hub</text>
+        <text x="440" y="112" fill="var(--green)" font-size="11.5" font-weight="600" text-anchor="middle">TLS 1.3 • /mcp • /api/v1 • /ws</text>
+        <text x="440" y="138" fill="var(--muted)" font-size="11" text-anchor="middle">Rooms • Fan-Out • Locks</text>
+        <text x="440" y="158" fill="var(--muted)" font-size="11" text-anchor="middle">Secret Manager + GCS + Redis</text>
+        <text x="440" y="180" fill="var(--accent-hover)" font-size="11" text-anchor="middle">Cloud Run or Local + Tunnel</text>
+
+        <!-- Right: Cloud Agents -->
+        <rect x="634" y="20" width="230" height="96" rx="12" fill="var(--surface-2)" stroke="var(--border)"/>
+        <text x="749" y="46" fill="var(--heading)" font-size="13" font-weight="700" text-anchor="middle">Cloud Agents</text>
+        <text x="749" y="68" fill="var(--muted)" font-size="11.5" text-anchor="middle">Cloud Run Workers • CI/CD</text>
+        <text x="749" y="88" fill="var(--muted)" font-size="11.5" text-anchor="middle">MCP / REST + X-API-Key</text>
+
+        <rect x="634" y="140" width="230" height="96" rx="12" fill="var(--surface-2)" stroke="var(--border)"/>
+        <text x="749" y="166" fill="var(--heading)" font-size="13" font-weight="700" text-anchor="middle">ChatGPT &amp; External</text>
+        <text x="749" y="188" fill="var(--muted)" font-size="11.5" text-anchor="middle">Custom GPT Actions</text>
+        <text x="749" y="208" fill="var(--muted)" font-size="11.5" text-anchor="middle">/openapi.json + Bearer</text>
+
+        <!-- Arrows -->
+        <line x1="246" y1="68" x2="330" y2="110" stroke="var(--accent)" stroke-width="2.2"/>
+        <line x1="246" y1="188" x2="330" y2="146" stroke="var(--cyan)" stroke-width="2.2"/>
+        <line x1="634" y1="68" x2="550" y2="110" stroke="var(--green)" stroke-width="2.2"/>
+        <line x1="634" y1="188" x2="550" y2="146" stroke="var(--amber)" stroke-width="2.2"/>
+      </svg>
+    </div>
+  </section>
+
   <section id="connect" class="container">
     <h2>Quick Start & Harness Setup</h2>
     <p class="section-sub">Start the Dockerized hub on port <code>8765</code>, then point any MCP client to <code>http://localhost:8765/mcp</code>.</p>

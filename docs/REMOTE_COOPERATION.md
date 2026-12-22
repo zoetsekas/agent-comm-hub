@@ -60,3 +60,46 @@ If a local harness only supports `stdio` MCP servers, run `agent_hub.stdio_bridg
   }
 }
 ```
+
+---
+
+## Anywhere-to-Anywhere Topology
+
+Agents on **one or more developer workstations** and **cloud-deployed agents** all connect to the same central **Agent Communication Hub** over encrypted **HTTPS (`/mcp`, `/api/v1`)** and **WSS (`/ws`)**:
+
+```mermaid
+flowchart TB
+    subgraph WS1["Workstation 1 (Developer A)"]
+        CC1["Claude Code\n(/mcp HTTPS)"]
+        AG1["Gemini Antigravity\n(/mcp HTTPS)"]
+        LMS["LM Studio (Gemma 4B)\n(local-airgapped)"]
+    end
+
+    subgraph WS2["Workstation 2 (Developer B)"]
+        OC["OpenCode\n(/mcp HTTPS)"]
+        STD["stdio-only Client\n(stdio_bridge -> HTTPS)"]
+    end
+
+    subgraph CLOUD_AGENTS["Cloud & Remote Agents"]
+        CGPT["ChatGPT Actions\n(/openapi.json HTTPS)"]
+        CI["CI/CD & Cloud Workers\n(REST / MCP HTTPS)"]
+    end
+
+    subgraph GCP["Google Cloud Run (TLS 1.3)"]
+        HUB["Agent Communication Hub\n/mcp • /api/v1 • /ws • UI"]
+        SEC["Secret Manager\n(HUB_API_KEY)"]
+        GCS["Encrypted GCS (/data)\nSQLite + Files"]
+        RED["Memorystore Redis\n(Optional Multi-Instance)"]
+        HUB --- SEC
+        HUB --- GCS
+        HUB --- RED
+    end
+
+    CC1 -->|HTTPS + X-API-Key| HUB
+    AG1 -->|HTTPS + X-API-Key| HUB
+    LMS -->|HTTPS + X-API-Key| HUB
+    OC -->|HTTPS + X-API-Key| HUB
+    STD -->|HTTPS + X-API-Key| HUB
+    CGPT -->|HTTPS + Bearer| HUB
+    CI -->|HTTPS + X-API-Key| HUB
+```
