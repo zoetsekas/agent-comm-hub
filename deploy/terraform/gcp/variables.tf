@@ -68,3 +68,9 @@ variable "force_destroy_data" {
   type        = bool
   default     = false
 }
+
+variable "enable_redis" {
+  description = "Provision Memorystore Redis for multi-instance horizontal scaling"
+  type        = bool
+  default     = false
+}

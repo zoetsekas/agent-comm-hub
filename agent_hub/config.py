@@ -29,6 +29,8 @@ class HubSettings(BaseSettings):
     otel_enabled: bool = False
     otel_service_name: str = "agent-comm-hub"
     otel_exporter_otlp_endpoint: str | None = None
+    redis_url: str | None = None
+    database_url: str | None = None
 
     def ensure_db_dir(self) -> Path:
         """Ensure parent directory for SQLite database exists."""

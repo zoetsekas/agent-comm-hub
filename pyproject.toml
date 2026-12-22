@@ -28,6 +28,10 @@ otel = [
     "opentelemetry-exporter-otlp>=1.28.0",
     "opentelemetry-instrumentation-fastapi>=0.49b0",
 ]
+cloud = [
+    "redis>=5.2.0",
+    "asyncpg>=0.30.0",
+]
 
 [project.scripts]
 agent-hub = "agent_hub.main:cli_entry"

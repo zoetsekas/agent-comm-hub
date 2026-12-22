@@ -187,3 +187,20 @@ resource "google_cloud_run_v2_service_iam_member" "public_invoker" {
   role     = "roles/run.invoker"
   member   = "allUsers"
 }
+
+# 6. Optional Memorystore Redis for horizontal multi-instance pub/sub
+resource "google_project_service" "redis" {
+  count              = var.enable_redis ? 1 : 0
+  service            = "redis.googleapis.com"
+  disable_on_destroy = false
+}
+
+resource "google_redis_instance" "hub" {
+  count          = var.enable_redis ? 1 : 0
+  name           = "${var.service_name}-redis"
+  tier           = "BASIC"
+  memory_size_gb = 1
+  region         = var.region
+
+  depends_on = [google_project_service.redis]
+}

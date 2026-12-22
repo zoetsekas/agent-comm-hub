@@ -124,3 +124,62 @@ class EventBroker:
             project_total = sum(len(queues) for queues in self._project_subscribers.values())
             return len(self._global_subscribers) + project_total
         return len(self._project_subscribers.get(project_id, ()))
+
+
+class RedisEventBroker(EventBroker):
+    """Cross-instance pub/sub broker backed by Redis PUBLISH/PSUBSCRIBE.
+
+    Preserves the exact ``EventBroker`` interface so ``HubService`` and ``/ws``
+    work identically across multiple cloud instances.
+    """
+
+    def __init__(self, redis_url: str, max_queue_size: int = 512) -> None:
+        super().__init__(max_queue_size=max_queue_size)
+        self._redis_url = redis_url
+        self._redis: Any = None
+        self._listener_task: asyncio.Task[None] | None = None
+
+    async def start(self) -> None:
+        """Connect to Redis and start background PSUBSCRIBE fan-out loop."""
+        import redis.asyncio as aioredis
+
+        self._redis = aioredis.from_url(self._redis_url, decode_responses=True)
+        self._listener_task = asyncio.create_task(self._listen_loop())
+
+    async def stop(self) -> None:
+        """Stop background listener and close Redis connection."""
+        if self._listener_task is not None:
+            self._listener_task.cancel()
+            try:
+                await self._listener_task
+            except asyncio.CancelledError:
+                pass
+            self._listener_task = None
+        if self._redis is not None:
+            await self._redis.aclose()
+            self._redis = None
+
+    async def _listen_loop(self) -> None:
+        pubsub = self._redis.pubsub()
+        await pubsub.psubscribe("hub:events:*")
+        try:
+            async for msg in pubsub.listen():
+                if msg.get("type") != "pmessage":
+                    continue
+                try:
+                    event = HubEvent.model_validate_json(msg["data"])
+                    super().publish(event)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Failed to decode Redis HubEvent: %s", exc)
+        finally:
+            await pubsub.punsubscribe("hub:events:*")
+            await pubsub.aclose()
+
+    def publish(self, event: HubEvent) -> None:
+        """Publish event to Redis (falling back to local fan-out if not started)."""
+        if self._redis is None:
+            super().publish(event)
+            return
+        channel = f"hub:events:{event.project_id}"
+        payload = event.model_dump_json()
+        asyncio.create_task(self._redis.publish(channel, payload))

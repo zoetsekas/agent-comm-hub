@@ -11,7 +11,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from agent_hub.broker import EventBroker
+from agent_hub.broker import EventBroker, RedisEventBroker
 from agent_hub.config import HubSettings
 from agent_hub.models import (
     AgentDiscoveryQuery,
@@ -63,7 +63,11 @@ class HubService:
             files_dir=settings.files_dir,
             max_file_size_bytes=settings.max_file_size_bytes,
         )
-        self.broker = EventBroker()
+        self.broker: EventBroker = (
+            RedisEventBroker(settings.redis_url)
+            if settings.redis_url
+            else EventBroker()
+        )
         self._locks: dict[tuple[str, str], tuple[ResourceLock, float]] = {}
 
     async def startup(self) -> None:
@@ -71,10 +75,14 @@ class HubService:
         self.settings.ensure_db_dir()
         self.settings.ensure_files_dir()
         await self.storage.initialize()
+        if isinstance(self.broker, RedisEventBroker):
+            await self.broker.start()
         logger.info("HubService started")
 
     async def shutdown(self) -> None:
-        """Shut down storage cleanly."""
+        """Shut down broker and storage cleanly."""
+        if isinstance(self.broker, RedisEventBroker):
+            await self.broker.stop()
         await self.storage.close()
         logger.info("HubService stopped")
 
