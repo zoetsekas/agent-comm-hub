@@ -714,7 +714,7 @@ class HubStorage:
         cursor = await conn.execute(
             """
             SELECT p.id, p.slug, p.name, p.description,
-                   p.tags_json, p.github_repo_url, p.is_open, p.created_at,
+                   p.tags_json, p.github_repo_url, p.is_open, p.max_agents, p.created_at,
                    (SELECT COUNT(*) FROM sessions s WHERE s.project_id = p.id) AS agent_count,
                    (SELECT COUNT(*) FROM messages m WHERE m.project_id = p.id) AS message_count
             FROM projects p
@@ -792,6 +792,7 @@ class HubStorage:
             tags=list(payload.tags),
             github_repo_url=payload.github_repo_url,
             is_open=payload.is_open,
+            max_agents=payload.max_agents,
             created_at=now,
             agent_count=0,
             message_count=0,
@@ -868,7 +869,7 @@ class HubStorage:
         cursor = await conn.execute(
             """
             SELECT p.id, p.slug, p.name, p.description,
-                   p.tags_json, p.github_repo_url, p.is_open, p.created_at,
+                   p.tags_json, p.github_repo_url, p.is_open, p.max_agents, p.created_at,
                    (SELECT COUNT(*) FROM sessions s WHERE s.project_id = p.id) AS agent_count,
                    (SELECT COUNT(*) FROM messages m WHERE m.project_id = p.id) AS message_count
             FROM projects p
@@ -1343,7 +1344,7 @@ class HubStorage:
                 await cnt_cur.close()
                 if cnt_row is not None and int(cnt_row["cnt"]) >= max_agents_val:
                     raise ConflictError(
-                        f"Project '{project_slug}' has reached its max_agents limit ({max_agents_val})"
+                        f"Project '{project_row['slug']}' has reached its max_agents limit ({max_agents_val})"
                     )
 
             session_id = generate_id("agt")
@@ -3576,7 +3577,7 @@ class HubStorage:
         cursor = await conn.execute(
             """
             SELECT p.id, p.slug, p.name, p.description,
-                   p.tags_json, p.github_repo_url, p.is_open, p.created_at,
+                   p.tags_json, p.github_repo_url, p.is_open, p.max_agents, p.created_at,
                    (SELECT COUNT(*) FROM sessions s WHERE s.project_id = p.id) AS agent_count,
                    (SELECT COUNT(*) FROM messages m WHERE m.project_id = p.id) AS message_count
             FROM projects p
