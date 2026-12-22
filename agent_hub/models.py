@@ -891,6 +891,42 @@ class Artifact(BaseModel):
     updated_at: str
 
 
+class LockAcquireRequest(BaseModel):
+    """Payload to acquire or refresh an ephemeral in-memory TTL lock on a resource."""
+
+    session_id: str
+    resource: str
+    ttl_seconds: int = Field(default=120, ge=5, le=3600)
+
+    @field_validator("session_id")
+    @classmethod
+    def _validate_session_id(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValidationError("session_id cannot be empty")
+        return cleaned
+
+    @field_validator("resource")
+    @classmethod
+    def _validate_resource(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValidationError("resource cannot be empty")
+        return cleaned
+
+
+class ResourceLock(BaseModel):
+    """Active ephemeral in-memory resource lock."""
+
+    project_id: str
+    resource: str
+    owner_session_id: str
+    owner_name: str
+    acquired_at: str
+    expires_at: str
+    ttl_seconds: int
+
+
 class HubEvent(BaseModel):
     """Real-time pub/sub event emitted over the in-memory broker and WebSockets."""
 

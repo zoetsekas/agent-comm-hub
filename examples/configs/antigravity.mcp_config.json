@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "agent-hub": {
+      "serverUrl": "http://localhost:8765/mcp"
+    },
+    "agent-hub-stdio": {
+      "command": "python",
+      "args": ["-m", "agent_hub.stdio_bridge"],
+      "env": {
+        "HUB_BASE_URL": "http://localhost:8765"
+      }
+    }
+  }
+}

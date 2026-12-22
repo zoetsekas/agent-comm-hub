@@ -108,6 +108,34 @@ def create_app(settings: HubSettings | None = None) -> FastAPI:
     app.include_router(api_router)
     app.include_router(ws_router)
 
+    @app.get("/.well-known/mcp", include_in_schema=False)
+    @app.get("/.well-known/mcp.json", include_in_schema=False)
+    async def mcp_discovery_card() -> dict[str, Any]:
+        """Return the MCP Well-Known Discovery Card describing transport and capabilities."""
+        return {
+            "name": "agent-comm-hub",
+            "version": __version__,
+            "protocol": "mcp",
+            "transport": "streamable-http",
+            "endpoint": "/mcp",
+            "auth": (
+                {"type": "api_key", "headers": ["X-API-Key", "Authorization"]}
+                if resolved_settings.api_key
+                else {"type": "none"}
+            ),
+            "capabilities": [
+                "projects",
+                "rooms",
+                "subgroup_fanout",
+                "direct_messages",
+                "file_passing",
+                "capability_matchmaking",
+                "room_agency",
+                "compact_wire",
+                "in_memory_locks",
+            ],
+        }
+
     mcp_adapter = _MCPMountAdapter(mcp_http_app, api_key=resolved_settings.api_key)
     for mcp_path in ("/mcp", "/mcp/"):
         app.router.routes.append(

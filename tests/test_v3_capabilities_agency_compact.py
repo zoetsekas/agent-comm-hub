@@ -9,11 +9,13 @@ from typing import Any
 
 import httpx
 import httpx2
+import pytest
 from fastapi import FastAPI
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from starlette.testclient import TestClient
 
+from agent_hub import __version__
 from agent_hub.config import HubSettings
 from agent_hub.main import create_app
 from agent_hub.stdio_bridge import create_stdio_bridge
@@ -1057,3 +1059,361 @@ async def test_v3_compact_mode_coalesce_and_sliced_download_mcp_and_stdio(
     assert b_sliced["total_lines"] == 5
     assert b_sliced["start_line"] == 2
     assert b_sliced["end_line"] == 4
+
+
+def _extract_tool_list(result: Any) -> list[Any]:
+    """Parse a list-returning MCP tool call result across structuredContent or TextContent items."""
+    structured = getattr(result, "structuredContent", None)
+    if structured is not None:
+        if isinstance(structured, dict) and "result" in structured and isinstance(structured["result"], list):
+            return structured["result"]
+        if isinstance(structured, list):
+            return structured
+    content = getattr(result, "content", None)
+    if not content:
+        return []
+    parsed = [json.loads(item.text) for item in content]
+    if len(parsed) == 1 and isinstance(parsed[0], list):
+        return parsed[0]
+    return parsed
+
+
+async def test_v3_mcp_well_known_discovery_card(
+    api_client: httpx.AsyncClient,
+    auth_api_client: httpx.AsyncClient,
+) -> None:
+    """Verify GET /.well-known/mcp and /.well-known/mcp.json return the MCP Discovery Card."""
+    expected_capabilities = [
+        "projects",
+        "rooms",
+        "subgroup_fanout",
+        "direct_messages",
+        "file_passing",
+        "capability_matchmaking",
+        "room_agency",
+        "compact_wire",
+        "in_memory_locks",
+    ]
+
+    for path in ("/.well-known/mcp", "/.well-known/mcp.json"):
+        resp = await api_client.get(path)
+        assert resp.status_code == 200
+        card = resp.json()
+        assert card == {
+            "name": "agent-comm-hub",
+            "version": __version__,
+            "protocol": "mcp",
+            "transport": "streamable-http",
+            "endpoint": "/mcp",
+            "auth": {"type": "none"},
+            "capabilities": expected_capabilities,
+        }
+
+        # Discovery card remains readable without auth header and advertises API key headers
+        auth_resp = await auth_api_client.get(path)
+        assert auth_resp.status_code == 200
+        auth_card = auth_resp.json()
+        assert auth_card == {
+            "name": "agent-comm-hub",
+            "version": __version__,
+            "protocol": "mcp",
+            "transport": "streamable-http",
+            "endpoint": "/mcp",
+            "auth": {"type": "api_key", "headers": ["X-API-Key", "Authorization"]},
+            "capabilities": expected_capabilities,
+        }
+
+
+async def test_v3_ephemeral_in_memory_locks_rest(
+    api_client: httpx.AsyncClient,
+    hub_app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify ephemeral in-memory TTL locks, 409 conflict, 403 release guard, and lazy expiration over REST."""
+    proj = (
+        await api_client.post(
+            "/api/v1/projects",
+            json={"name": "Lock Hub", "slug": "lock-hub"},
+        )
+    ).json()
+    s1 = (
+        await api_client.post(
+            f"/api/v1/projects/{proj['id']}/sessions",
+            json={"name": "lock-owner", "harness": "claude-code"},
+        )
+    ).json()
+    s2 = (
+        await api_client.post(
+            f"/api/v1/projects/{proj['id']}/sessions",
+            json={"name": "lock-challenger", "harness": "opencode"},
+        )
+    ).json()
+
+    # Validation & NotFound checks
+    blank_res = await api_client.post(
+        f"/api/v1/projects/{proj['slug']}/locks",
+        json={"session_id": s1["id"], "resource": "   "},
+    )
+    assert blank_res.status_code == 422
+
+    missing_sess = await api_client.post(
+        f"/api/v1/projects/{proj['slug']}/locks",
+        json={"session_id": "agt_nonexistent", "resource": "src/app.py"},
+    )
+    assert missing_sess.status_code == 404
+
+    # Acquire lock by s1 (resource whitespace is stripped)
+    acq1 = await api_client.post(
+        f"/api/v1/projects/{proj['slug']}/locks",
+        json={"session_id": s1["id"], "resource": "  src/app.py  ", "ttl_seconds": 60},
+    )
+    assert acq1.status_code == 200
+    lock1 = acq1.json()
+    assert lock1["project_id"] == proj["id"]
+    assert lock1["resource"] == "src/app.py"
+    assert lock1["owner_session_id"] == s1["id"]
+    assert lock1["owner_name"] == "lock-owner"
+    assert lock1["ttl_seconds"] == 60
+    assert lock1["acquired_at"]
+    assert lock1["expires_at"]
+
+    # Refresh by same owner succeeds
+    refresh1 = await api_client.post(
+        f"/api/v1/projects/{proj['slug']}/locks",
+        json={"session_id": s1["id"], "resource": "src/app.py", "ttl_seconds": 120},
+    )
+    assert refresh1.status_code == 200
+    assert refresh1.json()["ttl_seconds"] == 120
+
+    # List locks
+    listed = (await api_client.get(f"/api/v1/projects/{proj['slug']}/locks")).json()
+    assert len(listed) == 1
+    assert listed[0]["resource"] == "src/app.py"
+
+    # Conflict 409 when s2 attempts to acquire same resource
+    conflict_resp = await api_client.post(
+        f"/api/v1/projects/{proj['slug']}/locks",
+        json={"session_id": s2["id"], "resource": "src/app.py", "ttl_seconds": 30},
+    )
+    assert conflict_resp.status_code == 409
+    assert "lock-owner" in conflict_resp.json()["detail"]
+
+    # PermissionDenied 403 when s2 attempts to release s1's lock
+    deny_resp = await api_client.delete(
+        f"/api/v1/projects/{proj['slug']}/locks",
+        params={"resource": "src/app.py", "session_id": s2["id"]},
+    )
+    assert deny_resp.status_code == 403
+    assert "Only the lock owner" in deny_resp.json()["detail"]
+
+    # Owner s1 releases lock cleanly
+    rel_resp = await api_client.delete(
+        f"/api/v1/projects/{proj['slug']}/locks",
+        params={"resource": "src/app.py", "session_id": s1["id"]},
+    )
+    assert rel_resp.status_code == 200
+    assert rel_resp.json() == {"released": True, "resource": "src/app.py"}
+
+    # Empty after release
+    assert (await api_client.get(f"/api/v1/projects/{proj['slug']}/locks")).json() == []
+
+    # Lazy TTL expiration pruning allows s2 to take over after expiry without SQLite writes
+    fake_now = [1000.0]
+    monkeypatch.setattr("agent_hub.service.time.monotonic", lambda: fake_now[0])
+    acq_ttl = await api_client.post(
+        f"/api/v1/projects/{proj['slug']}/locks",
+        json={"session_id": s1["id"], "resource": "task:build", "ttl_seconds": 10},
+    )
+    assert acq_ttl.status_code == 200
+    assert len((await api_client.get(f"/api/v1/projects/{proj['slug']}/locks")).json()) == 1
+
+    # Advance monotonic clock past 10s TTL
+    fake_now[0] = 1015.0
+    assert (await api_client.get(f"/api/v1/projects/{proj['slug']}/locks")).json() == []
+    assert ("task:build" not in [lk["resource"] for lk in await hub_app.state.service.list_locks(proj["id"])])
+
+    acq_s2 = await api_client.post(
+        f"/api/v1/projects/{proj['slug']}/locks",
+        json={"session_id": s2["id"], "resource": "task:build", "ttl_seconds": 30},
+    )
+    assert acq_s2.status_code == 200
+    assert acq_s2.json()["owner_session_id"] == s2["id"]
+
+
+async def test_v3_ephemeral_in_memory_locks_mcp_and_stdio(
+    hub_app: FastAPI,
+) -> None:
+    """Verify acquire_lock, release_lock, list_locks parity over Streamable HTTP /mcp and stdio_bridge."""
+    # --- Part A: Streamable HTTP /mcp ---
+    transport = httpx2.ASGITransport(app=hub_app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://testserver") as http_client:
+        async with streamable_http_client(
+            "http://testserver/mcp",
+            http_client=http_client,
+        ) as (read_stream, write_stream):
+            async with ClientSession(read_stream, write_stream) as session:
+                await session.initialize()
+                tool_names = {t.name for t in (await session.list_tools()).tools}
+                assert {"acquire_lock", "release_lock", "list_locks"}.issubset(tool_names)
+
+                proj = _extract_tool_json(
+                    await session.call_tool(
+                        "create_project",
+                        {"name": "MCP Locks", "slug": "mcp-locks"},
+                    )
+                )
+                s1 = _extract_tool_json(
+                    await session.call_tool(
+                        "register_session",
+                        {"project_ref": proj["slug"], "name": "mcp-lock-a", "harness": "claude-code"},
+                    )
+                )
+                s2 = _extract_tool_json(
+                    await session.call_tool(
+                        "register_session",
+                        {"project_ref": proj["slug"], "name": "mcp-lock-b", "harness": "chatgpt"},
+                    )
+                )
+
+                lock_res = _extract_tool_json(
+                    await session.call_tool(
+                        "acquire_lock",
+                        {
+                            "project_ref": proj["slug"],
+                            "session_id": s1["id"],
+                            "resource": "docs/spec.md",
+                            "ttl_seconds": 90,
+                        },
+                    )
+                )
+                assert lock_res["resource"] == "docs/spec.md"
+                assert lock_res["owner_session_id"] == s1["id"]
+                assert lock_res["ttl_seconds"] == 90
+
+                listed = _extract_tool_list(
+                    await session.call_tool("list_locks", {"project_ref": proj["slug"]})
+                )
+                assert len(listed) == 1
+                assert listed[0]["resource"] == "docs/spec.md"
+
+                # Conflict error when s2 tries to acquire
+                conflict_call = await session.call_tool(
+                    "acquire_lock",
+                    {
+                        "project_ref": proj["slug"],
+                        "session_id": s2["id"],
+                        "resource": "docs/spec.md",
+                    },
+                )
+                assert conflict_call.is_error
+                assert "mcp-lock-a" in conflict_call.content[0].text or "acquire_lock" in conflict_call.content[0].text
+
+                # Permission error when s2 tries to release
+                deny_call = await session.call_tool(
+                    "release_lock",
+                    {
+                        "project_ref": proj["slug"],
+                        "session_id": s2["id"],
+                        "resource": "docs/spec.md",
+                    },
+                )
+                assert deny_call.is_error
+                assert "Only the lock owner" in deny_call.content[0].text or "release_lock" in deny_call.content[0].text
+
+                # Owner s1 releases
+                released = _extract_tool_json(
+                    await session.call_tool(
+                        "release_lock",
+                        {
+                            "project_ref": proj["slug"],
+                            "session_id": s1["id"],
+                            "resource": "docs/spec.md",
+                        },
+                    )
+                )
+                assert released == {"released": True, "resource": "docs/spec.md"}
+
+                listed_after = _extract_tool_list(
+                    await session.call_tool("list_locks", {"project_ref": proj["slug"]})
+                )
+                assert listed_after == []
+
+    # --- Part B: stdio_bridge ---
+    bridge = create_stdio_bridge(
+        hub_url="http://testserver",
+        transport=httpx.ASGITransport(app=hub_app),
+    )
+    b_proj = _extract_tool_json(
+        await bridge.call_tool("create_project", {"name": "Stdio Locks", "slug": "stdio-locks"})
+    )
+    b1 = _extract_tool_json(
+        await bridge.call_tool(
+            "register_session",
+            {"project_ref": b_proj["slug"], "name": "bridge-lock-a", "harness": "claude-code"},
+        )
+    )
+    b2 = _extract_tool_json(
+        await bridge.call_tool(
+            "register_session",
+            {"project_ref": b_proj["slug"], "name": "bridge-lock-b", "harness": "opencode"},
+        )
+    )
+
+    b_lock = _extract_tool_json(
+        await bridge.call_tool(
+            "acquire_lock",
+            {
+                "project_ref": b_proj["slug"],
+                "session_id": b1["id"],
+                "resource": "task:migrate-db",
+                "ttl_seconds": 45,
+            },
+        )
+    )
+    assert b_lock["owner_session_id"] == b1["id"]
+    assert b_lock["ttl_seconds"] == 45
+
+    b_listed = _extract_tool_list(
+        await bridge.call_tool("list_locks", {"project_ref": b_proj["slug"]})
+    )
+    assert len(b_listed) == 1
+    assert b_listed[0]["resource"] == "task:migrate-db"
+
+    with pytest.raises(Exception) as conflict_exc:
+        await bridge.call_tool(
+            "acquire_lock",
+            {
+                "project_ref": b_proj["slug"],
+                "session_id": b2["id"],
+                "resource": "task:migrate-db",
+            },
+        )
+    assert "409" in str(conflict_exc.value.__cause__)
+
+    with pytest.raises(Exception) as deny_exc:
+        await bridge.call_tool(
+            "release_lock",
+            {
+                "project_ref": b_proj["slug"],
+                "session_id": b2["id"],
+                "resource": "task:migrate-db",
+            },
+        )
+    assert "403" in str(deny_exc.value.__cause__)
+
+    b_rel = _extract_tool_json(
+        await bridge.call_tool(
+            "release_lock",
+            {
+                "project_ref": b_proj["slug"],
+                "session_id": b1["id"],
+                "resource": "task:migrate-db",
+            },
+        )
+    )
+    assert b_rel == {"released": True, "resource": "task:migrate-db"}
+
+    b_listed_after = _extract_tool_list(
+        await bridge.call_tool("list_locks", {"project_ref": b_proj["slug"]})
+    )
+    assert b_listed_after == []

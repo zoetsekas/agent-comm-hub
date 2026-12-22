@@ -685,6 +685,45 @@ def create_stdio_bridge(
             json_body=body,
         )
 
+    @mcp.tool()
+    async def acquire_lock(
+        project_ref: str,
+        session_id: str,
+        resource: str,
+        ttl_seconds: int = 120,
+    ) -> dict[str, Any]:
+        """Acquire or refresh an ephemeral in-memory TTL lock on a file or task resource."""
+        return await _call(
+            "POST",
+            f"/api/v1/projects/{_encode_segment(project_ref)}/locks",
+            json_body={
+                "session_id": session_id,
+                "resource": resource,
+                "ttl_seconds": ttl_seconds,
+            },
+        )
+
+    @mcp.tool()
+    async def release_lock(
+        project_ref: str,
+        session_id: str,
+        resource: str,
+    ) -> dict[str, Any]:
+        """Release an ephemeral in-memory lock owned by the given session."""
+        return await _call(
+            "DELETE",
+            f"/api/v1/projects/{_encode_segment(project_ref)}/locks",
+            params={"resource": resource, "session_id": session_id},
+        )
+
+    @mcp.tool()
+    async def list_locks(project_ref: str) -> list[dict[str, Any]]:
+        """List active ephemeral in-memory locks in a project."""
+        return await _call(
+            "GET",
+            f"/api/v1/projects/{_encode_segment(project_ref)}/locks",
+        )
+
     return mcp
 
 

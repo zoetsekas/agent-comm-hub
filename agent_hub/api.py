@@ -46,6 +46,7 @@ from agent_hub.models import (
     InboxResponse,
     IngestBatchRequest,
     IngestBatchResponse,
+    LockAcquireRequest,
     Message,
     MessageAck,
     MessageAckRequest,
@@ -55,6 +56,7 @@ from agent_hub.models import (
     Project,
     ProjectCreate,
     ProjectFile,
+    ResourceLock,
     RoomAgency,
     RoomAgencyAssignment,
     RoomMembershipRequest,
@@ -755,6 +757,48 @@ async def ack_message(
 ) -> MessageAck:
     """Record a lightweight micro-receipt (ack, lgtm, approved, blocked) on a message."""
     return await _call_service(service.ack_message(project_ref, message_id, payload))
+
+
+@router.get(
+    "/projects/{project_ref}/locks",
+    response_model=list[ResourceLock],
+    dependencies=[Depends(require_api_key)],
+)
+async def list_locks(
+    project_ref: str,
+    service: HubService = Depends(get_service),
+) -> list[ResourceLock]:
+    """List active ephemeral in-memory locks for a project."""
+    return await _call_service(service.list_locks(project_ref))
+
+
+@router.post(
+    "/projects/{project_ref}/locks",
+    response_model=ResourceLock,
+    dependencies=[Depends(require_api_key)],
+)
+async def acquire_lock(
+    project_ref: str,
+    payload: LockAcquireRequest,
+    service: HubService = Depends(get_service),
+) -> ResourceLock:
+    """Acquire or refresh an ephemeral in-memory TTL lock on a file or task resource."""
+    return await _call_service(service.acquire_lock(project_ref, payload))
+
+
+@router.delete(
+    "/projects/{project_ref}/locks",
+    response_model=dict[str, Any],
+    dependencies=[Depends(require_api_key)],
+)
+async def release_lock(
+    project_ref: str,
+    resource: str = Query(...),
+    session_id: str = Query(...),
+    service: HubService = Depends(get_service),
+) -> dict[str, Any]:
+    """Release an ephemeral in-memory lock owned by the requesting session."""
+    return await _call_service(service.release_lock(project_ref, resource, session_id))
 
 
 @router.get(

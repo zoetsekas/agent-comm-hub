@@ -6,7 +6,10 @@ import asyncio
 import base64
 import binascii
 import logging
+import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 from agent_hub.broker import EventBroker
 from agent_hub.config import HubSettings
@@ -19,6 +22,7 @@ from agent_hub.models import (
     ArtifactUpsert,
     Channel,
     ChannelCreate,
+    ConflictError,
     FileDownloadResponse,
     FileUploadRequest,
     GroupUpsert,
@@ -26,13 +30,17 @@ from agent_hub.models import (
     InboxResponse,
     IngestBatchRequest,
     IngestBatchResponse,
+    LockAcquireRequest,
     Message,
     MessageAck,
     MessageAckRequest,
     MessageSend,
+    NotFoundError,
+    PermissionDeniedError,
     Project,
     ProjectCreate,
     ProjectFile,
+    ResourceLock,
     RoomAgency,
     RoomAgencyAssignment,
     SessionRegister,
@@ -56,6 +64,7 @@ class HubService:
             max_file_size_bytes=settings.max_file_size_bytes,
         )
         self.broker = EventBroker()
+        self._locks: dict[tuple[str, str], tuple[ResourceLock, float]] = {}
 
     async def startup(self) -> None:
         """Prepare storage directories and initialize the SQLite database."""
@@ -598,3 +607,88 @@ class HubService:
             )
         )
         return ack
+
+    def _prune_expired_locks(self, now_mono: float | None = None) -> None:
+        """Remove expired in-memory resource locks lazily."""
+        current = time.monotonic() if now_mono is None else now_mono
+        expired_keys = [
+            key for key, (_lock, expiry) in self._locks.items() if expiry <= current
+        ]
+        for key in expired_keys:
+            del self._locks[key]
+
+    async def acquire_lock(
+        self,
+        project_ref: str,
+        payload: LockAcquireRequest,
+    ) -> ResourceLock:
+        """Acquire or refresh an ephemeral in-memory TTL lock on a project resource."""
+        project = await self.storage.resolve_project(project_ref)
+        session = await self.storage.get_session(payload.session_id)
+        if session.project_id != project.id:
+            raise NotFoundError(
+                f"Session '{payload.session_id}' not found in project '{project.slug}'"
+            )
+
+        now_mono = time.monotonic()
+        self._prune_expired_locks(now_mono)
+
+        key = (project.id, payload.resource)
+        existing_entry = self._locks.get(key)
+        if existing_entry is not None:
+            existing_lock, _expiry = existing_entry
+            if existing_lock.owner_session_id != payload.session_id:
+                raise ConflictError(
+                    f"Resource '{payload.resource}' is locked by '{existing_lock.owner_name}'"
+                )
+
+        now_dt = datetime.now(UTC)
+        expires_dt = now_dt + timedelta(seconds=payload.ttl_seconds)
+        lock = ResourceLock(
+            project_id=project.id,
+            resource=payload.resource,
+            owner_session_id=session.id,
+            owner_name=session.name,
+            acquired_at=now_dt.isoformat().replace("+00:00", "Z"),
+            expires_at=expires_dt.isoformat().replace("+00:00", "Z"),
+            ttl_seconds=payload.ttl_seconds,
+        )
+        self._locks[key] = (lock, now_mono + payload.ttl_seconds)
+        return lock
+
+    async def release_lock(
+        self,
+        project_ref: str,
+        resource: str,
+        session_id: str,
+    ) -> dict[str, Any]:
+        """Release an ephemeral in-memory lock if owned by the requesting session."""
+        clean_resource = resource.strip()
+        if not clean_resource:
+            raise ValidationError("resource cannot be empty")
+        clean_session_id = session_id.strip()
+        if not clean_session_id:
+            raise ValidationError("session_id cannot be empty")
+
+        project = await self.storage.resolve_project(project_ref)
+        self._prune_expired_locks()
+
+        key = (project.id, clean_resource)
+        existing_entry = self._locks.get(key)
+        if existing_entry is not None:
+            existing_lock, _expiry = existing_entry
+            if existing_lock.owner_session_id != clean_session_id:
+                raise PermissionDeniedError("Only the lock owner can release this lock")
+            del self._locks[key]
+
+        return {"released": True, "resource": clean_resource}
+
+    async def list_locks(self, project_ref: str) -> list[ResourceLock]:
+        """List active non-expired ephemeral in-memory locks for a project."""
+        project = await self.storage.resolve_project(project_ref)
+        self._prune_expired_locks()
+        return [
+            lock
+            for (pid, _resource), (lock, _expiry) in self._locks.items()
+            if pid == project.id
+        ]

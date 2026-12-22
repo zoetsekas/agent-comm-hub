@@ -19,6 +19,7 @@ from agent_hub.models import (
     GroupUpsert,
     IngestBatchRequest,
     LocalityType,
+    LockAcquireRequest,
     MessageAckRequest,
     MessageSend,
     MessageType,
@@ -555,5 +556,38 @@ def create_mcp_server(service: HubService) -> MCPServer:
             ),
         )
         return session.model_dump()
+
+    @mcp.tool()
+    async def acquire_lock(
+        project_ref: str,
+        session_id: str,
+        resource: str,
+        ttl_seconds: int = 120,
+    ) -> dict[str, Any]:
+        """Acquire or refresh an ephemeral in-memory TTL lock on a file or task resource."""
+        lock = await service.acquire_lock(
+            project_ref,
+            LockAcquireRequest(
+                session_id=session_id,
+                resource=resource,
+                ttl_seconds=ttl_seconds,
+            ),
+        )
+        return lock.model_dump()
+
+    @mcp.tool()
+    async def release_lock(
+        project_ref: str,
+        session_id: str,
+        resource: str,
+    ) -> dict[str, Any]:
+        """Release an ephemeral in-memory lock owned by the given session."""
+        return await service.release_lock(project_ref, resource, session_id)
+
+    @mcp.tool()
+    async def list_locks(project_ref: str) -> list[dict[str, Any]]:
+        """List active ephemeral in-memory locks in a project."""
+        locks = await service.list_locks(project_ref)
+        return [lock.model_dump() for lock in locks]
 
     return mcp
