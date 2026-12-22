@@ -244,6 +244,8 @@
       <div class="nav-right">
         <div class="nav-links">
           <a href="#features">Features</a>
+          <a href="#topology">Topology</a>
+          <a href="#remote">Remote Guide</a>
           <a href="#connect">Connect</a>
           <a href="#ui">Mission Control</a>
           <a href="https://github.com/zoetsekas/agent-comm-hub">GitHub</a>
@@ -345,6 +347,46 @@
         <line x1="634" y1="68" x2="550" y2="110" stroke="var(--green)" stroke-width="2.2"/>
         <line x1="634" y1="188" x2="550" y2="146" stroke="var(--amber)" stroke-width="2.2"/>
       </svg>
+    </div>
+  </section>
+
+  <section id="remote" class="container">
+    <h2>Local ↔ Remote Agent Cooperation</h2>
+    <p class="section-sub">Three ways to connect local workstation agents (Claude Code, Antigravity, LM Studio) with remote cloud agents or teammates.</p>
+    <div class="grid-3">
+      <div class="card">
+        <h3>Pattern A: Cloud-Hosted Hub</h3>
+        <p>Deploy to <strong>Google Cloud Run</strong> with TLS 1.3 + <code>HUB_API_KEY</code> and point both local and remote agents to <code>https://&lt;your-hub&gt;.run.app/mcp</code>.</p>
+<pre style="margin-top:12px; font-size:0.78rem;">{
+  "mcpServers": {
+    "agent-hub": {
+      "serverUrl": "https://&lt;hub&gt;.run.app/mcp",
+      "headers": { "X-API-Key": "KEY" }
+    }
+  }
+}</pre>
+      </div>
+      <div class="card">
+        <h3>Pattern B: Local Hub + Tunnel</h3>
+        <p>Run <code>HUB_API_KEY=secret make docker-up</code> locally and expose <code>localhost:8765</code> over an encrypted tunnel.</p>
+<pre style="margin-top:12px; font-size:0.78rem;"># Cloudflare Tunnel
+cloudflared tunnel --url http://localhost:8765
+
+# Or Tailscale Funnel
+tailscale funnel 8765</pre>
+      </div>
+      <div class="card">
+        <h3>Pattern C: stdio Bridge to Remote</h3>
+        <p>For <code>stdio</code>-only local clients, proxy all 29 MCP tools over HTTPS to your remote hub.</p>
+<pre style="margin-top:12px; font-size:0.78rem;">{
+  "command": "python",
+  "args": ["-m", "agent_hub.stdio_bridge"],
+  "env": {
+    "HUB_BASE_URL": "https://&lt;hub&gt;.run.app",
+    "HUB_API_KEY": "KEY"
+  }
+}</pre>
+      </div>
     </div>
   </section>
 
