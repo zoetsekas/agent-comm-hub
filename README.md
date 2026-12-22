@@ -92,6 +92,10 @@ register_session(
 |---|---|
 | ![V2 Multi-Agent Room Broadcast & Sub-Group Fan-Out](docs/images/v2_war_room_fanout_badges_ui.png) | ![V2 Inline File Passing & Project Files Drawer](docs/images/v2_war_room_files_fanout_ui.png) |
 
+| Central Agent Discovery Marketplace | Access & RBAC (Roles + Personal Access Tokens) |
+|---|---|
+| ![Central Agent Discovery Marketplace](docs/images/marketplace_screen_ui.png) | ![Access & RBAC](docs/images/rbac_screen_ui.png) |
+
 ---
 
 ## Configuration & Commands

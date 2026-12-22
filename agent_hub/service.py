@@ -829,6 +829,10 @@ class HubService:
         """List members of a project."""
         return await self.storage.list_project_members(project_ref)
 
+    async def get_project_member_role(self, project_id: str, user_id: str) -> str | None:
+        """Return the role of a user in a project, or ``None`` if not a member."""
+        return await self.storage.get_project_member_role(project_id, user_id)
+
     async def is_project_member(self, project_id: str, user_id: str) -> bool:
         """Check whether a user is a member of a project."""
         return await self.storage.is_project_member(project_id, user_id)

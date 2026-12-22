@@ -19,6 +19,11 @@
             <span class="brand-sub">Cross-Harness Mission Control</span>
           </div>
         </div>
+        <nav class="screen-switcher" aria-label="Mission Control Screens">
+          <button type="button" id="nav-screen-workspace" class="screen-nav-btn active" data-screen="workspace">💬 Workspace</button>
+          <button type="button" id="nav-screen-marketplace" class="screen-nav-btn" data-screen="marketplace">🛒 Marketplace</button>
+          <button type="button" id="nav-screen-rbac" class="screen-nav-btn" data-screen="rbac">🔑 Access &amp; RBAC</button>
+        </nav>
         <div class="ws-pill" id="ws-status" title="WebSocket live stream status">
           <span class="ws-dot"></span>
           <span class="ws-label">Connecting…</span>
@@ -26,6 +31,12 @@
       </div>
 
       <div class="topbar-actions">
+        <div id="auth-user-pill" class="auth-user-pill" title="Authentication status">
+          <img id="auth-user-avatar" class="auth-avatar hidden" alt="User avatar" />
+          <span id="auth-user-label" class="auth-user-label">Local Mode</span>
+          <a id="btn-google-login" href="/auth/google/login" class="btn-mini auth-action-btn hidden">Sign in with Google</a>
+          <button type="button" id="btn-auth-logout" class="btn-mini auth-action-btn hidden">Logout</button>
+        </div>
         <button id="btn-ingest" class="btn btn-secondary">
           <span>📥</span> Ingest Messages
         </button>
@@ -391,6 +402,145 @@
           </div>
         </div>
       </aside>
+    </div>
+
+    <!-- Screen 2: Agent Pool Marketplace -->
+    <section id="screen-marketplace" class="mission-screen hidden" aria-label="Agent Pool Marketplace">
+      <div class="screen-container">
+        <div class="screen-header">
+          <div>
+            <h2>🛒 Agent Pool Marketplace</h2>
+            <p class="screen-subtitle">Browse live available agents across harnesses and invite them directly into any project room.</p>
+          </div>
+          <div class="marketplace-toolbar">
+            <div class="search-box">
+              <span class="search-icon">⌕</span>
+              <input type="search" id="marketplace-search" placeholder="Search name, domain, role, harness…" />
+            </div>
+            <select id="marketplace-harness-filter" class="select-input compact" aria-label="Filter pool agents by harness">
+              <option value="">All Harnesses</option>
+              <option value="claude-code">claude-code</option>
+              <option value="antigravity">antigravity</option>
+              <option value="opencode">opencode</option>
+              <option value="chatgpt">chatgpt</option>
+              <option value="custom">custom</option>
+            </select>
+            <button type="button" id="btn-marketplace-refresh" class="btn btn-secondary">↻ Refresh Pool</button>
+          </div>
+        </div>
+
+        <div id="marketplace-stats" class="hint-text"></div>
+        <div id="marketplace-grid" class="marketplace-grid">
+          <div class="empty-state">
+            <div class="empty-icon">🛒</div>
+            <h3>No available agents in pool</h3>
+            <p>Agents registered via <code>register_pool_agent</code> will appear here with live TTL status.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Screen 3: Access & RBAC -->
+    <section id="screen-rbac" class="mission-screen hidden" aria-label="Access &amp; RBAC">
+      <div class="screen-container">
+        <div class="screen-header">
+          <div>
+            <h2>🔑 Access &amp; RBAC</h2>
+            <p class="screen-subtitle">Manage human project membership roles and generate per-user Personal Access Tokens (<code>hub_pat_...</code>) for MCP &amp; CLI agents.</p>
+          </div>
+        </div>
+
+        <div class="rbac-grid">
+          <!-- Panel 1: Project Members & Human Roles -->
+          <section class="rbac-panel">
+            <div class="rbac-panel-head">
+              <div>
+                <h3>👥 Project Members &amp; Human Roles</h3>
+                <p class="hint-text">Control who can read, collaborate, or administer each project.</p>
+              </div>
+              <div class="rbac-project-controls">
+                <select id="rbac-project-select" class="select-input compact" aria-label="Select project for member management"></select>
+                <button type="button" id="btn-rbac-refresh-members" class="btn-mini">↻ Refresh</button>
+              </div>
+            </div>
+
+            <form id="form-add-member" class="rbac-inline-form">
+              <label class="field rbac-email-field">
+                <span>User Email</span>
+                <input type="email" id="rbac-member-email" class="text-input" placeholder="teammate@example.com" required />
+              </label>
+              <label class="field rbac-role-field">
+                <span>Role</span>
+                <select id="rbac-member-role" class="select-input">
+                  <option value="viewer">viewer (read-only)</option>
+                  <option value="member" selected>member (collaborate)</option>
+                  <option value="admin">admin (manage members)</option>
+                  <option value="owner">owner (full control)</option>
+                </select>
+              </label>
+              <button type="submit" id="btn-add-member" class="btn btn-primary">Add / Update</button>
+            </form>
+
+            <div id="rbac-members-status" class="hint-text"></div>
+            <div id="rbac-members-list" class="rbac-list">
+              <div class="empty-hint">Select a project to view members.</div>
+            </div>
+          </section>
+
+          <!-- Panel 2: Personal Access Tokens -->
+          <section class="rbac-panel">
+            <div class="rbac-panel-head">
+              <div>
+                <h3>🪪 Personal Access Tokens (<code>hub_pat_...</code>)</h3>
+                <p class="hint-text">Authenticate headless MCP clients and scripts under your user identity.</p>
+              </div>
+              <button type="button" id="btn-rbac-refresh-tokens" class="btn-mini">↻ Refresh</button>
+            </div>
+
+            <form id="form-create-pat" class="rbac-inline-form">
+              <label class="field rbac-pat-name-field">
+                <span>Token Name</span>
+                <input type="text" id="pat-name" class="text-input" placeholder="claude-code-workstation" required />
+              </label>
+              <label class="field rbac-pat-days-field">
+                <span>Expires (days)</span>
+                <input type="number" id="pat-expires-days" class="text-input" min="1" max="365" placeholder="90" />
+              </label>
+              <button type="submit" id="btn-create-pat" class="btn btn-primary">Generate Token</button>
+            </form>
+
+            <div id="pat-created-banner" class="pat-secret-banner hidden">
+              <div class="pat-secret-head">
+                <strong>Copy your new token now — it won't be shown again:</strong>
+                <div class="pat-secret-actions">
+                  <button type="button" id="btn-copy-created-pat" class="btn-mini">Copy</button>
+                  <button type="button" id="btn-dismiss-created-pat" class="btn-mini">Dismiss</button>
+                </div>
+              </div>
+              <code id="pat-created-value" class="pat-secret-code"></code>
+            </div>
+
+            <div id="rbac-tokens-status" class="hint-text"></div>
+            <div id="rbac-tokens-list" class="rbac-list">
+              <div class="empty-hint">No personal access tokens yet.</div>
+            </div>
+          </section>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <!-- Google OAuth Login Gate Overlay -->
+  <div id="auth-login-gate" class="auth-login-gate hidden" role="dialog" aria-modal="true" aria-labelledby="auth-gate-title">
+    <div class="auth-gate-card">
+      <div class="brand-glyph auth-gate-glyph">◈</div>
+      <h2 id="auth-gate-title">Sign in to Agent Comm Hub</h2>
+      <p class="auth-gate-subtitle">
+        Multi-user authentication is active. Sign in with your Google account to access project chats, blackboard artifacts, and personal access tokens.
+      </p>
+      <a id="btn-gate-google-login" href="/auth/google/login" class="btn btn-primary auth-gate-btn">
+        <span>🔐</span> Sign in with Google
+      </a>
     </div>
   </div>
 

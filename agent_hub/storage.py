@@ -3555,12 +3555,12 @@ class HubStorage:
         await cursor.close()
         return [self._row_to_project_member(row) for row in rows]
 
-    async def is_project_member(self, project_id: str, user_id: str) -> bool:
-        """Check whether ``user_id`` is a member of ``project_id``."""
+    async def get_project_member_role(self, project_id: str, user_id: str) -> str | None:
+        """Return the project role of ``user_id`` in ``project_id``, or ``None`` if not a member."""
         conn = self._require_conn()
         cursor = await conn.execute(
             """
-            SELECT 1
+            SELECT role
             FROM project_members
             WHERE project_id = ? AND user_id = ?
             LIMIT 1
@@ -3569,7 +3569,11 @@ class HubStorage:
         )
         row = await cursor.fetchone()
         await cursor.close()
-        return row is not None
+        return str(row["role"]) if row is not None else None
+
+    async def is_project_member(self, project_id: str, user_id: str) -> bool:
+        """Check whether ``user_id`` is a member of ``project_id``."""
+        return await self.get_project_member_role(project_id, user_id) is not None
 
     async def list_projects_for_user(self, user_id: str) -> list[Project]:
         """List projects the given user belongs to, ordered by creation time."""

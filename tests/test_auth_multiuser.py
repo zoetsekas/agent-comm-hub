@@ -365,3 +365,187 @@ def test_websocket_multiuser_auth_and_membership(tmp_path: Path) -> None:
         with client.websocket_connect(f"/ws?project_ref=ws-oauth&api_key={pat_a}") as ws:
             ws.send_json({"action": "ping"})
             assert ws.receive_json() == {"event_type": "pong"}
+
+
+async def test_project_rbac_role_enforcement(
+    oauth_app: FastAPI,
+    oauth_client: httpx.AsyncClient,
+) -> None:
+    """Enforce viewer/member/admin/owner RBAC across project endpoints."""
+    service: HubService = oauth_app.state.service
+
+    owner = await service.storage.upsert_google_user("owner@example.com", "Owner", "", "sub-owner")
+    admin = await service.storage.upsert_google_user("admin@example.com", "Admin", "", "sub-admin")
+    member = await service.storage.upsert_google_user("member@example.com", "Member", "", "sub-member")
+    viewer = await service.storage.upsert_google_user("viewer@example.com", "Viewer", "", "sub-viewer")
+    target_user = await service.storage.upsert_google_user("newbie@example.com", "Newbie", "", "sub-newbie")
+
+    pat_owner = (await service.storage.create_user_token(owner.id, "owner-pat")).plaintext_token
+    pat_admin = (await service.storage.create_user_token(admin.id, "admin-pat")).plaintext_token
+    pat_member = (await service.storage.create_user_token(member.id, "member-pat")).plaintext_token
+    pat_viewer = (await service.storage.create_user_token(viewer.id, "viewer-pat")).plaintext_token
+
+    # Owner creates project -> auto-added as owner
+    proj_resp = await oauth_client.post(
+        "/api/v1/projects",
+        json={"name": "RBAC Project", "slug": "rbac-proj"},
+        headers={"Authorization": f"Bearer {pat_owner}"},
+    )
+    assert proj_resp.status_code == 201
+    proj_id = proj_resp.json()["id"]
+    assert await service.get_project_member_role(proj_id, owner.id) == "owner"
+
+    # Owner adds admin, member, and viewer
+    for email, role in [
+        ("admin@example.com", "admin"),
+        ("member@example.com", "member"),
+        ("viewer@example.com", "viewer"),
+    ]:
+        r = await oauth_client.post(
+            "/api/v1/projects/rbac-proj/members",
+            json={"email": email, "role": role},
+            headers={"Authorization": f"Bearer {pat_owner}"},
+        )
+        assert r.status_code == 201, r.text
+
+    # Seed a session, message, and pool agent for RBAC checks
+    sess = (
+        await oauth_client.post(
+            "/api/v1/projects/rbac-proj/sessions",
+            json={"name": "rbac-agent", "harness": "claude-code"},
+            headers={"Authorization": f"Bearer {pat_owner}"},
+        )
+    ).json()
+    msg_id = (
+        await oauth_client.post(
+            "/api/v1/projects/rbac-proj/messages",
+            json={"sender_name": "Owner", "content": "Seed msg", "requires_ack": True},
+            headers={"Authorization": f"Bearer {pat_owner}"},
+        )
+    ).json()["message"]["id"]
+    pool_agent = (
+        await oauth_client.post(
+            "/api/v1/pool/agents",
+            json={"name": "pool-worker", "harness": "opencode", "capabilities": ["python"]},
+            headers={"Authorization": f"Bearer {pat_owner}"},
+        )
+    ).json()
+
+    # 1. Viewer: read endpoints succeed (200), write/member/admin endpoints return 403
+    for get_url in [
+        "/api/v1/projects/rbac-proj/messages",
+        "/api/v1/projects/rbac-proj/files",
+        "/api/v1/projects/rbac-proj/artifacts",
+        "/api/v1/projects/rbac-proj/channels",
+        "/api/v1/projects/rbac-proj/sessions",
+        "/api/v1/projects/rbac-proj/groups",
+        "/api/v1/projects/rbac-proj/agencies",
+        "/api/v1/projects/rbac-proj/members",
+    ]:
+        resp = await oauth_client.get(get_url, headers={"Authorization": f"Bearer {pat_viewer}"})
+        assert resp.status_code == 200, f"Viewer GET {get_url} returned {resp.status_code}"
+
+    for method, url, body in [
+        ("POST", "/api/v1/projects/rbac-proj/messages", {"sender_name": "Viewer", "content": "nope"}),
+        ("POST", "/api/v1/projects/rbac-proj/files", {"filename": "v.txt", "content_text": "nope"}),
+        ("PUT", "/api/v1/projects/rbac-proj/artifacts", {"key": "k1", "content": "nope"}),
+        ("POST", "/api/v1/projects/rbac-proj/channels/general/join", {"session_id": sess["id"]}),
+        ("POST", "/api/v1/projects/rbac-proj/channels/general/leave", {"session_id": sess["id"]}),
+        (
+            "POST",
+            f"/api/v1/projects/rbac-proj/messages/{msg_id}/ack",
+            {"session_id": sess["id"], "status": "ack"},
+        ),
+        ("POST", "/api/v1/projects/rbac-proj/members", {"email": target_user.email, "role": "viewer"}),
+    ]:
+        resp = await oauth_client.request(
+            method, url, json=body, headers={"Authorization": f"Bearer {pat_viewer}"}
+        )
+        assert resp.status_code == 403, f"Expected 403 for viewer {method} {url}, got {resp.status_code}"
+
+    # 2. Member: member write endpoints succeed, admin endpoints return 403
+    m_msg = await oauth_client.post(
+        "/api/v1/projects/rbac-proj/messages",
+        json={"sender_name": "Member", "content": "member hello"},
+        headers={"Authorization": f"Bearer {pat_member}"},
+    )
+    assert m_msg.status_code == 201
+
+    m_file = await oauth_client.post(
+        "/api/v1/projects/rbac-proj/files",
+        json={"filename": "m.txt", "content_text": "ok"},
+        headers={"Authorization": f"Bearer {pat_member}"},
+    )
+    assert m_file.status_code == 201
+
+    m_art = await oauth_client.put(
+        "/api/v1/projects/rbac-proj/artifacts",
+        json={"key": "member-doc", "content": "draft"},
+        headers={"Authorization": f"Bearer {pat_member}"},
+    )
+    assert m_art.status_code == 200
+
+    m_ack = await oauth_client.post(
+        f"/api/v1/projects/rbac-proj/messages/{msg_id}/ack",
+        json={"session_id": sess["id"], "status": "ack"},
+        headers={"Authorization": f"Bearer {pat_member}"},
+    )
+    assert m_ack.status_code == 200
+
+    for method, url, body in [
+        ("PATCH", "/api/v1/projects/rbac-proj", {"description": "hijack"}),
+        ("POST", "/api/v1/projects/rbac-proj/members", {"email": target_user.email, "role": "viewer"}),
+        ("POST", "/api/v1/projects/rbac-proj/invitations", {"pool_agent_id": pool_agent["id"], "room_name": "general"}),
+        (
+            "PUT",
+            "/api/v1/projects/rbac-proj/channels/general/agency",
+            {"session_id": sess["id"], "agency_role": "observer"},
+        ),
+        (
+            "PUT",
+            "/api/v1/projects/rbac-proj/groups",
+            {"name": "core-team", "member_session_ids": [sess["id"]]},
+        ),
+    ]:
+        resp = await oauth_client.request(
+            method, url, json=body, headers={"Authorization": f"Bearer {pat_member}"}
+        )
+        assert resp.status_code == 403, f"Expected 403 for member {method} {url}, got {resp.status_code}"
+
+    # 3. Admin and Owner succeed on all admin endpoints
+    for token in (pat_admin, pat_owner):
+        assert (
+            await oauth_client.patch(
+                "/api/v1/projects/rbac-proj",
+                json={"description": "Updated by admin/owner"},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        ).status_code == 200
+        assert (
+            await oauth_client.post(
+                "/api/v1/projects/rbac-proj/members",
+                json={"email": target_user.email, "role": "viewer"},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        ).status_code == 201
+        assert (
+            await oauth_client.post(
+                "/api/v1/projects/rbac-proj/invitations",
+                json={"pool_agent_id": pool_agent["id"], "room_name": "general"},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        ).status_code == 201
+        assert (
+            await oauth_client.put(
+                "/api/v1/projects/rbac-proj/channels/general/agency",
+                json={"session_id": sess["id"], "agency_role": "gatekeeper"},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        ).status_code == 200
+        assert (
+            await oauth_client.put(
+                "/api/v1/projects/rbac-proj/groups",
+                json={"name": "core-team", "member_session_ids": [sess["id"]]},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        ).status_code == 200

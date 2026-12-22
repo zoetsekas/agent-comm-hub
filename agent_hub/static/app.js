@@ -105,6 +105,9 @@ const SAMPLE_TRANSCRIPT_LINES = `[claude-code:architect] Let's split the auth mo
 
 const state = {
   apiKey: localStorage.getItem(STORAGE_KEYS.API_KEY) || "",
+  authMode: "none",
+  currentUser: null,
+  activeScreen: "workspace", // 'workspace' | 'marketplace' | 'rbac'
   projects: [],
   activeProject: null,
   channels: [],
@@ -118,6 +121,8 @@ const state = {
   rightTab: "blackboard", // 'blackboard' | 'files' | 'agents'
   activeChannel: null,
   poolAgents: [],
+  projectMembers: [],
+  userTokens: [],
   discoveryResult: null,
   agencyModalSessionId: null,
   messages: [],
@@ -137,6 +142,39 @@ const el = {};
 function cacheElements() {
   const ids = [
     "ws-status",
+    "nav-screen-workspace",
+    "nav-screen-marketplace",
+    "nav-screen-rbac",
+    "auth-user-pill",
+    "auth-user-avatar",
+    "auth-user-label",
+    "btn-google-login",
+    "btn-auth-logout",
+    "auth-login-gate",
+    "screen-marketplace",
+    "marketplace-search",
+    "marketplace-harness-filter",
+    "btn-marketplace-refresh",
+    "marketplace-stats",
+    "marketplace-grid",
+    "screen-rbac",
+    "rbac-project-select",
+    "btn-rbac-refresh-members",
+    "form-add-member",
+    "rbac-member-email",
+    "rbac-member-role",
+    "rbac-members-status",
+    "rbac-members-list",
+    "btn-rbac-refresh-tokens",
+    "form-create-pat",
+    "pat-name",
+    "pat-expires-days",
+    "pat-created-banner",
+    "pat-created-value",
+    "btn-copy-created-pat",
+    "btn-dismiss-created-pat",
+    "rbac-tokens-status",
+    "rbac-tokens-list",
     "left-rail",
     "right-rail",
     "btn-toggle-left",
@@ -1576,9 +1614,299 @@ async function loadPoolAgents() {
     const agents = await apiFetch("/api/v1/pool/agents");
     state.poolAgents = Array.isArray(agents) ? agents : [];
     renderPoolAgents();
+    renderMarketplaceGrid();
   } catch (err) {
     el["pool-agent-list"].innerHTML = `<div class="empty-hint">Pool unavailable: ${escapeHtml(err.message)}</div>`;
+    if (el["marketplace-grid"]) {
+      el["marketplace-grid"].innerHTML = `<div class="empty-hint">Pool unavailable: ${escapeHtml(err.message)}</div>`;
+    }
   }
+}
+
+/* ---------- 3-Screen Mission Control, Auth, Marketplace & RBAC ---------- */
+
+function switchScreen(screen) {
+  const valid = screen === "marketplace" || screen === "rbac" ? screen : "workspace";
+  state.activeScreen = valid;
+
+  el["nav-screen-workspace"]?.classList.toggle("active", valid === "workspace");
+  el["nav-screen-marketplace"]?.classList.toggle("active", valid === "marketplace");
+  el["nav-screen-rbac"]?.classList.toggle("active", valid === "rbac");
+
+  el.workspace?.classList.toggle("hidden", valid !== "workspace");
+  el["screen-marketplace"]?.classList.toggle("hidden", valid !== "marketplace");
+  el["screen-rbac"]?.classList.toggle("hidden", valid !== "rbac");
+
+  if (el["btn-toggle-right"]) {
+    el["btn-toggle-right"].classList.toggle("hidden", valid !== "workspace");
+  }
+
+  if (valid === "marketplace") {
+    loadPoolAgents().catch(() => {});
+  } else if (valid === "rbac") {
+    syncRbacProjectSelect();
+    loadProjectMembers().catch(() => {});
+    loadUserTokens().catch(() => {});
+  }
+}
+
+function renderAuthState() {
+  const isOAuth = state.authMode === "google_oauth";
+  const user = state.currentUser;
+
+  if (isOAuth && !user) {
+    el["auth-login-gate"]?.classList.remove("hidden");
+    el["auth-user-label"].textContent = "Sign in required";
+    el["auth-user-avatar"]?.classList.add("hidden");
+    el["btn-google-login"]?.classList.remove("hidden");
+    el["btn-auth-logout"]?.classList.add("hidden");
+    return;
+  }
+
+  el["auth-login-gate"]?.classList.add("hidden");
+
+  if (isOAuth && user) {
+    el["auth-user-label"].textContent = user.name ? `${user.name} (${user.email})` : user.email;
+    if (user.avatar_url && el["auth-user-avatar"]) {
+      el["auth-user-avatar"].src = user.avatar_url;
+      el["auth-user-avatar"].classList.remove("hidden");
+    } else {
+      el["auth-user-avatar"]?.classList.add("hidden");
+    }
+    el["btn-google-login"]?.classList.add("hidden");
+    el["btn-auth-logout"]?.classList.remove("hidden");
+    return;
+  }
+
+  el["auth-user-label"].textContent = "Local Mode";
+  el["auth-user-avatar"]?.classList.add("hidden");
+  el["btn-google-login"]?.classList.add("hidden");
+  el["btn-auth-logout"]?.classList.add("hidden");
+}
+
+async function checkAuthSession() {
+  try {
+    const me = await apiFetch("/auth/me");
+    state.authMode = me?.auth_mode || "none";
+    state.currentUser = me?.user || null;
+  } catch {
+    state.authMode = "none";
+    state.currentUser = null;
+  }
+  renderAuthState();
+  return !(state.authMode === "google_oauth" && !state.currentUser);
+}
+
+function renderMarketplaceGrid() {
+  const grid = el["marketplace-grid"];
+  if (!grid) return;
+
+  const query = (el["marketplace-search"]?.value || "").trim().toLowerCase();
+  const harnessFilter = (el["marketplace-harness-filter"]?.value || "").trim().toLowerCase();
+
+  const filtered = (state.poolAgents || []).filter((agent) => {
+    if (harnessFilter && (agent.harness || "").toLowerCase() !== harnessFilter) {
+      return false;
+    }
+    if (!query) return true;
+    const domains = Array.isArray(agent.profile?.domains) ? agent.profile.domains : [];
+    const caps = Array.isArray(agent.capabilities) ? agent.capabilities : [];
+    const haystack = [agent.name, agent.harness, agent.role, ...domains, ...caps]
+      .filter(Boolean)
+      .join(" ")
+      .toLowerCase();
+    return haystack.includes(query);
+  });
+
+  if (el["marketplace-stats"]) {
+    el["marketplace-stats"].textContent = `${filtered.length} of ${state.poolAgents.length} available pool agent(s)`;
+  }
+
+  if (filtered.length === 0) {
+    grid.innerHTML = `
+      <div class="empty-state">
+        <div class="empty-icon">🛒</div>
+        <h3>${state.poolAgents.length === 0 ? "No available agents in pool" : "No agents match your filters"}</h3>
+        <p>${
+          state.poolAgents.length === 0
+            ? "Agents registered via <code>register_pool_agent</code> will appear here with live TTL status."
+            : "Try clearing the search term or switching the harness filter."
+        }</p>
+      </div>
+    `;
+    return;
+  }
+
+  const projectOptionsHtml =
+    state.projects.length > 0
+      ? state.projects
+          .map((p) => {
+            const selected = state.activeProject?.id === p.id ? "selected" : "";
+            return `<option value="${escapeHtml(p.id)}" ${selected}>${escapeHtml(p.name)} (${escapeHtml(p.slug)})</option>`;
+          })
+          .join("")
+      : '<option value="">No projects available</option>';
+
+  const defaultRoom = state.activeChannel || "general";
+
+  grid.innerHTML = filtered
+    .map((agent) => {
+      const ttlLabel = formatPoolTtlBadge(agent.expires_at, agent.ttl_seconds);
+      const roleLine = agent.role
+        ? `<div class="marketplace-card-role">${escapeHtml(agent.role)}</div>`
+        : '<div class="marketplace-card-role">General-purpose pool agent</div>';
+      const capsHtml = renderPoolCapabilityPillsHtml(agent);
+
+      return `
+        <article class="marketplace-card" data-marketplace-card="${escapeHtml(agent.id)}">
+          <div class="marketplace-card-header">
+            <div class="session-name-wrap">
+              <span class="status-dot status-online"></span>
+              <span class="session-name">${escapeHtml(agent.name)}</span>
+              <span class="harness-badge ${harnessClass(agent.harness)}">${escapeHtml(agent.harness)}</span>
+            </div>
+            <span class="pool-ttl-badge" title="Expires at ${escapeHtml(agent.expires_at || "")}">${escapeHtml(ttlLabel)}</span>
+          </div>
+          ${roleLine}
+          ${capsHtml}
+          <div class="marketplace-invite-bar">
+            <div class="marketplace-targets">
+              <select class="select-input compact" data-marketplace-project="${escapeHtml(agent.id)}" aria-label="Target project">
+                ${projectOptionsHtml}
+              </select>
+              <input type="text" class="text-input compact" data-marketplace-room="${escapeHtml(agent.id)}" value="${escapeHtml(defaultRoom)}" placeholder="Room (e.g. general)" aria-label="Target room" />
+            </div>
+            <button type="button" class="btn btn-primary compact-btn marketplace-invite-btn" data-marketplace-invite="${escapeHtml(agent.id)}" ${state.projects.length === 0 ? "disabled" : ""}>
+              📨 Invite to Project
+            </button>
+          </div>
+        </article>
+      `;
+    })
+    .join("");
+}
+
+function syncRbacProjectSelect() {
+  const select = el["rbac-project-select"];
+  if (!select) return;
+  const previous = select.value;
+  if (state.projects.length === 0) {
+    select.innerHTML = '<option value="">No projects</option>';
+    return;
+  }
+  select.innerHTML = state.projects
+    .map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)} (${escapeHtml(p.slug)})</option>`)
+    .join("");
+  if (previous && state.projects.some((p) => p.id === previous)) {
+    select.value = previous;
+  } else if (state.activeProject) {
+    select.value = state.activeProject.id;
+  }
+}
+
+async function loadProjectMembers() {
+  const projectId = el["rbac-project-select"]?.value || state.activeProject?.id;
+  const listEl = el["rbac-members-list"];
+  const statusEl = el["rbac-members-status"];
+  if (!listEl) return;
+
+  if (!projectId) {
+    state.projectMembers = [];
+    if (statusEl) statusEl.textContent = "";
+    listEl.innerHTML = '<div class="empty-hint">Select or create a project to manage members.</div>';
+    return;
+  }
+
+  try {
+    const members = await apiFetch(`/api/v1/projects/${encodeURIComponent(projectId)}/members`);
+    state.projectMembers = Array.isArray(members) ? members : [];
+    if (statusEl) statusEl.textContent = `${state.projectMembers.length} member(s) in project`;
+    renderProjectMembers();
+  } catch (err) {
+    if (statusEl) statusEl.textContent = "";
+    listEl.innerHTML = `<div class="empty-hint">Unable to load members: ${escapeHtml(err.message)}</div>`;
+  }
+}
+
+function renderProjectMembers() {
+  const listEl = el["rbac-members-list"];
+  if (!listEl) return;
+  if (state.projectMembers.length === 0) {
+    listEl.innerHTML = '<div class="empty-hint">No human members recorded for this project yet.</div>';
+    return;
+  }
+  listEl.innerHTML = state.projectMembers
+    .map(
+      (m) => `
+        <div class="rbac-item-card">
+          <div class="rbac-item-main">
+            <span class="rbac-item-title">${escapeHtml(m.name || m.email)}</span>
+            <span class="rbac-item-meta">${escapeHtml(m.email)} · Added ${escapeHtml(formatTime(m.added_at))}</span>
+          </div>
+          <div class="rbac-item-actions">
+            <span class="rbac-role-badge rbac-role-${escapeHtml(m.role)}">${escapeHtml(m.role)}</span>
+          </div>
+        </div>
+      `
+    )
+    .join("");
+}
+
+async function loadUserTokens() {
+  const listEl = el["rbac-tokens-list"];
+  const statusEl = el["rbac-tokens-status"];
+  if (!listEl) return;
+
+  if (state.authMode !== "google_oauth") {
+    state.userTokens = [];
+    if (statusEl) {
+      statusEl.textContent = "Personal Access Tokens require HUB_AUTH_MODE=google_oauth.";
+    }
+    listEl.innerHTML = '<div class="empty-hint">Server is running in Local Mode (no per-user PATs required).</div>';
+    return;
+  }
+
+  try {
+    const tokens = await apiFetch("/auth/tokens");
+    state.userTokens = Array.isArray(tokens) ? tokens : [];
+    const activeCount = state.userTokens.filter((t) => !t.revoked_at).length;
+    if (statusEl) statusEl.textContent = `${activeCount} active token(s) (${state.userTokens.length} total)`;
+    renderUserTokens();
+  } catch (err) {
+    if (statusEl) statusEl.textContent = "";
+    listEl.innerHTML = `<div class="empty-hint">Unable to load tokens: ${escapeHtml(err.message)}</div>`;
+  }
+}
+
+function renderUserTokens() {
+  const listEl = el["rbac-tokens-list"];
+  if (!listEl) return;
+  if (state.userTokens.length === 0) {
+    listEl.innerHTML = '<div class="empty-hint">No personal access tokens minted yet.</div>';
+    return;
+  }
+  listEl.innerHTML = state.userTokens
+    .map((tok) => {
+      const revoked = Boolean(tok.revoked_at);
+      const lastUsed = tok.last_used_at ? `Last used ${formatTime(tok.last_used_at)}` : "Never used";
+      const expiry = tok.expires_at ? `Expires ${tok.expires_at.slice(0, 10)}` : "No expiry";
+      return `
+        <div class="rbac-item-card">
+          <div class="rbac-item-main">
+            <span class="rbac-item-title">${escapeHtml(tok.name)} <code>${escapeHtml(tok.prefix)}…</code></span>
+            <span class="rbac-item-meta">${escapeHtml(lastUsed)} · ${escapeHtml(expiry)}</span>
+          </div>
+          <div class="rbac-item-actions">
+            ${
+              revoked
+                ? '<span class="rbac-role-badge rbac-role-viewer">Revoked</span>'
+                : `<button type="button" class="btn-mini" data-revoke-token="${escapeHtml(tok.id)}">Revoke</button>`
+            }
+          </div>
+        </div>
+      `;
+    })
+    .join("");
 }
 
 function renderPoolAgents() {
@@ -3202,6 +3530,135 @@ function bindEvents() {
     });
   });
 
+  // 3-Screen Mission Control Navigation & Auth
+  el["nav-screen-workspace"]?.addEventListener("click", () => switchScreen("workspace"));
+  el["nav-screen-marketplace"]?.addEventListener("click", () => switchScreen("marketplace"));
+  el["nav-screen-rbac"]?.addEventListener("click", () => switchScreen("rbac"));
+
+  el["btn-auth-logout"]?.addEventListener("click", async () => {
+    try {
+      await apiFetch("/auth/logout", { method: "POST" });
+      state.currentUser = null;
+      if (state.ws) {
+        state.ws.close();
+        state.ws = null;
+      }
+      renderAuthState();
+      showToast("Signed out", "info");
+    } catch (err) {
+      showToast(`Logout failed: ${err.message}`, "error");
+    }
+  });
+
+  // Marketplace Screen (Screen 2)
+  el["marketplace-search"]?.addEventListener("input", renderMarketplaceGrid);
+  el["marketplace-harness-filter"]?.addEventListener("change", renderMarketplaceGrid);
+  el["btn-marketplace-refresh"]?.addEventListener("click", () => loadPoolAgents());
+  el["marketplace-grid"]?.addEventListener("click", async (e) => {
+    const inviteBtn = e.target.closest("[data-marketplace-invite]");
+    if (!inviteBtn) return;
+    const poolAgentId = inviteBtn.getAttribute("data-marketplace-invite");
+    const card = inviteBtn.closest("[data-marketplace-card]");
+    const projectSelect = card?.querySelector("[data-marketplace-project]");
+    const roomInput = card?.querySelector("[data-marketplace-room]");
+    const projectRef = projectSelect?.value || state.activeProject?.id;
+    const roomName = (roomInput?.value || "general").trim() || "general";
+    if (!projectRef) {
+      showToast("Select a target project first", "error");
+      return;
+    }
+
+    const agent = state.poolAgents.find((a) => a.id === poolAgentId);
+    inviteBtn.disabled = true;
+    try {
+      await apiFetch(`/api/v1/projects/${encodeURIComponent(projectRef)}/invitations`, {
+        method: "POST",
+        body: JSON.stringify({
+          pool_agent_id: poolAgentId,
+          room_name: roomName,
+          message: "Invited via Mission Control Marketplace",
+        }),
+      });
+      showToast(`Invited ${agent?.name || poolAgentId} to #${roomName}`, "success");
+    } catch (err) {
+      showToast(`Invitation failed: ${err.message}`, "error");
+    } finally {
+      inviteBtn.disabled = false;
+    }
+  });
+
+  // Access & RBAC Screen (Screen 3)
+  el["rbac-project-select"]?.addEventListener("change", () => loadProjectMembers());
+  el["btn-rbac-refresh-members"]?.addEventListener("click", () => loadProjectMembers());
+  el["form-add-member"]?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const projectRef = el["rbac-project-select"]?.value || state.activeProject?.id;
+    if (!projectRef) {
+      showToast("Select a project first", "error");
+      return;
+    }
+    const email = el["rbac-member-email"].value.trim();
+    const role = el["rbac-member-role"].value;
+    try {
+      const saved = await apiFetch(
+        `/api/v1/projects/${encodeURIComponent(projectRef)}/members`,
+        { method: "POST", body: JSON.stringify({ email, role }) }
+      );
+      el["rbac-member-email"].value = "";
+      await loadProjectMembers();
+      showToast(`Updated ${saved.email} as ${saved.role}`, "success");
+    } catch (err) {
+      showToast(`Member update failed: ${err.message}`, "error");
+    }
+  });
+
+  el["btn-rbac-refresh-tokens"]?.addEventListener("click", () => loadUserTokens());
+  el["form-create-pat"]?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const name = el["pat-name"].value.trim();
+    const daysRaw = el["pat-expires-days"].value.trim();
+    const payload = {
+      name,
+      expires_days: daysRaw ? Number(daysRaw) : null,
+    };
+    try {
+      const created = await apiFetch("/auth/tokens", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      el["pat-name"].value = "";
+      el["pat-expires-days"].value = "";
+      el["pat-created-value"].textContent = created.plaintext_token;
+      el["pat-created-banner"].classList.remove("hidden");
+      await loadUserTokens();
+      showToast(`Generated token "${created.token.name}"`, "success");
+    } catch (err) {
+      showToast(`Token creation failed: ${err.message}`, "error");
+    }
+  });
+  el["btn-copy-created-pat"]?.addEventListener("click", () => {
+    const val = el["pat-created-value"]?.textContent || "";
+    if (val) copyText(val, "PAT copied");
+  });
+  el["btn-dismiss-created-pat"]?.addEventListener("click", () => {
+    el["pat-created-banner"]?.classList.add("hidden");
+    if (el["pat-created-value"]) el["pat-created-value"].textContent = "";
+  });
+  el["rbac-tokens-list"]?.addEventListener("click", async (e) => {
+    const revokeBtn = e.target.closest("[data-revoke-token]");
+    if (!revokeBtn) return;
+    const tokenId = revokeBtn.getAttribute("data-revoke-token");
+    revokeBtn.disabled = true;
+    try {
+      await apiFetch(`/auth/tokens/${encodeURIComponent(tokenId)}`, { method: "DELETE" });
+      await loadUserTokens();
+      showToast("Token revoked", "info");
+    } catch (err) {
+      showToast(`Revoke failed: ${err.message}`, "error");
+      revokeBtn.disabled = false;
+    }
+  });
+
   // Settings Modal
   el["btn-settings"].addEventListener("click", () => {
     el["settings-api-key"].value = state.apiKey;
@@ -3239,7 +3696,18 @@ async function init() {
   if (savedOp) el["composer-operator"].value = savedOp;
 
   setRightTab("blackboard");
+  switchScreen("workspace");
   bindEvents();
+
+  const canLoadWorkspace = await checkAuthSession();
+  if (!canLoadWorkspace) {
+    return;
+  }
+
+  if (!savedOp && state.currentUser) {
+    el["composer-operator"].value = state.currentUser.name || state.currentUser.email || "human-operator";
+  }
+
   connectWebSocket();
   await loadProjects();
 }
