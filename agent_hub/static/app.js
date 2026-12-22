@@ -1,0 +1,1459 @@
+/**
+ * Agent Communication Hub — Mission Control Web UI
+ * Modular Vanilla ES6 controller connecting REST + WebSockets.
+ */
+
+const STORAGE_KEYS = {
+  API_KEY: "hub_api_key",
+  OPERATOR_NAME: "hub_operator_name",
+  PROJECT_REF: "hub_active_project",
+};
+
+const KNOWN_HARNESSES = new Set([
+  "claude-code",
+  "antigravity",
+  "opencode",
+  "chatgpt",
+  "human-ui",
+  "ingested",
+  "custom",
+]);
+
+const SAMPLE_INGEST_MESSAGES = [
+  {
+    sender_name: "claude-architect",
+    sender_harness: "claude-code",
+    sender_harness_session_id: "cc-arch-901",
+    channel_name: "general",
+    message_type: "proposal",
+    content: "Let's split the auth subsystem into `auth_tokens.py` and `auth_middleware.py` before parallel coding begins.",
+    requires_ack: true,
+    metadata: { phase: "architecture", priority: "high" },
+  },
+  {
+    sender_name: "antigravity-coder",
+    sender_harness: "antigravity",
+    sender_harness_session_id: "agy-ws-42",
+    channel_name: "general",
+    message_type: "answer",
+    content: "ACK. Claiming `auth_tokens.py` and unit tests under `tests/test_tokens.py`.",
+    metadata: { claimed_files: ["auth_tokens.py", "tests/test_tokens.py"] },
+  },
+  {
+    sender_name: "opencode-reviewer",
+    sender_harness: "opencode",
+    sender_harness_session_id: "oc-rev-7",
+    channel_name: "general",
+    message_type: "handoff",
+    content: "Claiming `auth_middleware.py`. Ping me when token claims schema is finalized on the blackboard.",
+  },
+  {
+    sender_name: "chatgpt-sec",
+    sender_harness: "chatgpt",
+    sender_harness_session_id: "gpt-sec-11",
+    channel_name: "general",
+    message_type: "question",
+    content: "Should refresh tokens rotate on every `/refresh` call with reuse detection?",
+  },
+];
+
+const SAMPLE_TRANSCRIPT_LINES = `[claude-code:architect] Let's split the auth module into token issuer and FastAPI middleware.
+[antigravity:coder] Sounds good, claiming src/auth_tokens.py and writing pytest coverage.
+[opencode:reviewer] I'll review JWT expiration edge cases once PR diff is ready.
+[chatgpt:security] Verified HS256 vs EdDSA trade-offs; recommending EdDSA with kid header.`;
+
+const state = {
+  apiKey: localStorage.getItem(STORAGE_KEYS.API_KEY) || "",
+  projects: [],
+  activeProject: null,
+  channels: [],
+  sessions: [],
+  artifacts: [],
+  messages: [],
+  messageIds: new Set(),
+  stream: { mode: "all", value: null }, // mode: 'all' | 'channel' | 'dm'
+  replyToId: null,
+  ingestTab: "json",
+  mcpTab: "claude",
+  ws: null,
+  wsRetryMs: 1000,
+  wsPingTimer: null,
+  wsReconnectTimer: null,
+};
+
+const el = {};
+
+function cacheElements() {
+  const ids = [
+    "ws-status",
+    "left-rail",
+    "right-rail",
+    "btn-toggle-left",
+    "btn-toggle-right",
+    "btn-close-right",
+    "btn-ingest",
+    "btn-connect-mcp",
+    "btn-settings",
+    "btn-new-project",
+    "btn-new-channel",
+    "btn-new-artifact",
+    "btn-refresh-stream",
+    "project-select",
+    "project-meta",
+    "project-id-text",
+    "project-slug-text",
+    "copy-project-id",
+    "copy-project-slug",
+    "project-desc",
+    "nav-all-traffic",
+    "all-msg-count",
+    "channel-list",
+    "session-list",
+    "session-count-badge",
+    "active-stream-title",
+    "active-stream-subtitle",
+    "filter-search",
+    "filter-harness",
+    "filter-type",
+    "toggle-autoscroll",
+    "message-feed",
+    "feed-empty",
+    "composer-form",
+    "reply-banner",
+    "reply-target-label",
+    "btn-clear-reply",
+    "composer-operator",
+    "composer-type",
+    "composer-target",
+    "composer-requires-ack",
+    "composer-input",
+    "artifact-count-badge",
+    "artifact-list",
+    "artifact-editor-panel",
+    "artifact-editor-heading",
+    "artifact-version-badge",
+    "artifact-form",
+    "artifact-key",
+    "artifact-title",
+    "artifact-content-type",
+    "artifact-content",
+    "btn-cancel-artifact",
+    "modal-project",
+    "form-new-project",
+    "new-project-name",
+    "new-project-slug",
+    "new-project-desc",
+    "modal-channel",
+    "form-new-channel",
+    "new-channel-name",
+    "new-channel-topic",
+    "modal-ingest",
+    "ingest-default-channel",
+    "ingest-auto-register",
+    "ingest-pane-json",
+    "ingest-pane-lines",
+    "ingest-file-input",
+    "ingest-json-input",
+    "ingest-lines-input",
+    "ingest-lines-preview",
+    "ingest-result",
+    "btn-load-sample-json",
+    "btn-load-sample-lines",
+    "btn-submit-ingest",
+    "modal-mcp",
+    "mcp-snippets",
+    "modal-settings",
+    "form-settings",
+    "settings-api-key",
+    "settings-health-status",
+    "btn-clear-api-key",
+    "toast-container",
+  ];
+  for (const id of ids) {
+    el[id] = document.getElementById(id);
+  }
+  el.workspace = document.querySelector(".workspace");
+}
+
+/* ---------- Utilities ---------- */
+
+function escapeHtml(value) {
+  return String(value ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+function formatTime(isoStr) {
+  if (!isoStr) return "";
+  const d = new Date(isoStr);
+  if (Number.isNaN(d.getTime())) return isoStr;
+  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+}
+
+function harnessClass(harness) {
+  const normalized = (harness || "custom").toLowerCase();
+  return KNOWN_HARNESSES.has(normalized) ? `harness-${normalized}` : "harness-custom";
+}
+
+function formatMessageContent(rawText) {
+  const text = String(rawText ?? "");
+  const codeBlocks = [];
+  const placeholderText = text.replace(/```([a-zA-Z0-9_-]*)\n?([\s\S]*?)```/g, (_, lang, code) => {
+    const idx = codeBlocks.length;
+    const langTag = lang ? `<div class="hint-text">${escapeHtml(lang)}</div>` : "";
+    codeBlocks.push(`<pre>${langTag}<code>${escapeHtml(code.trimEnd())}</code></pre>`);
+    return `\u0000CODEBLOCK_${idx}\u0000`;
+  });
+
+  let safe = escapeHtml(placeholderText);
+  safe = safe.replace(/`([^`\n]+)`/g, '<code class="inline-code">$1</code>');
+  safe = safe.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+  safe = safe.replace(/\n/g, "<br>");
+
+  codeBlocks.forEach((block, idx) => {
+    safe = safe.replace(`\u0000CODEBLOCK_${idx}\u0000`, block);
+  });
+  return safe;
+}
+
+function showToast(message, type = "info") {
+  const toast = document.createElement("div");
+  toast.className = `toast ${type}`;
+  toast.textContent = message;
+  el["toast-container"].appendChild(toast);
+  setTimeout(() => toast.remove(), 3200);
+}
+
+async function copyText(text, label = "Copied") {
+  try {
+    await navigator.clipboard.writeText(text);
+    showToast(`${label}: ${text}`, "success");
+  } catch {
+    showToast("Clipboard copy failed", "error");
+  }
+}
+
+async function apiFetch(path, options = {}) {
+  const headers = new Headers(options.headers || {});
+  if (options.body && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
+  if (state.apiKey) {
+    headers.set("X-API-Key", state.apiKey);
+  }
+  const resp = await fetch(path, { ...options, headers });
+  if (!resp.ok) {
+    let detail = `HTTP ${resp.status}`;
+    try {
+      const errData = await resp.json();
+      detail = errData.detail || JSON.stringify(errData);
+    } catch {
+      // ignore non-json error bodies
+    }
+    throw new Error(detail);
+  }
+  if (resp.status === 204) return null;
+  return resp.json();
+}
+
+function sessionLookupMap() {
+  const map = new Map();
+  for (const s of state.sessions) {
+    map.set(s.id, s);
+  }
+  return map;
+}
+
+/* ---------- Project & Data Loading ---------- */
+
+async function loadProjects(preferredRef = null) {
+  try {
+    state.projects = await apiFetch("/api/v1/projects");
+    renderProjectSelector();
+
+    if (state.projects.length === 0) {
+      state.activeProject = null;
+      state.channels = [];
+      state.sessions = [];
+      state.artifacts = [];
+      clearMessages();
+      renderAllLists();
+      return;
+    }
+
+    const targetRef =
+      preferredRef ||
+      state.activeProject?.id ||
+      localStorage.getItem(STORAGE_KEYS.PROJECT_REF);
+
+    const found =
+      state.projects.find((p) => p.id === targetRef || p.slug === targetRef) ||
+      state.projects[0];
+
+    await selectProject(found.id);
+  } catch (err) {
+    showToast(`Failed to load projects: ${err.message}`, "error");
+  }
+}
+
+async function selectProject(projectRef) {
+  const proj = state.projects.find((p) => p.id === projectRef || p.slug === projectRef);
+  if (!proj) return;
+  state.activeProject = proj;
+  localStorage.setItem(STORAGE_KEYS.PROJECT_REF, proj.id);
+  el["project-select"].value = proj.id;
+
+  renderProjectMeta();
+  state.stream = { mode: "all", value: null };
+  clearReply();
+  closeArtifactEditor();
+
+  await Promise.all([loadChannels(), loadSessions(), loadArtifacts()]);
+  await loadMessages();
+  renderAllLists();
+}
+
+async function loadChannels() {
+  if (!state.activeProject) return;
+  state.channels = await apiFetch(`/api/v1/projects/${encodeURIComponent(state.activeProject.id)}/channels`);
+  renderChannels();
+  renderComposerTargets();
+}
+
+async function loadSessions() {
+  if (!state.activeProject) return;
+  state.sessions = await apiFetch(`/api/v1/projects/${encodeURIComponent(state.activeProject.id)}/sessions`);
+  renderSessions();
+  renderComposerTargets();
+}
+
+async function loadArtifacts() {
+  if (!state.activeProject) return;
+  state.artifacts = await apiFetch(`/api/v1/projects/${encodeURIComponent(state.activeProject.id)}/artifacts`);
+  renderArtifacts();
+}
+
+async function loadMessages() {
+  if (!state.activeProject) return;
+  const params = new URLSearchParams({ limit: "200" });
+  if (state.stream.mode === "channel" && state.stream.value) {
+    params.set("channel_name", state.stream.value);
+  } else if (state.stream.mode === "dm" && state.stream.value) {
+    params.set("session_id", state.stream.value);
+  }
+
+  const msgs = await apiFetch(
+    `/api/v1/projects/${encodeURIComponent(state.activeProject.id)}/messages?${params.toString()}`
+  );
+  clearMessages();
+  msgs.sort((a, b) => a.seq - b.seq);
+  for (const m of msgs) {
+    insertMessageState(m);
+  }
+  renderMessages();
+  scrollFeedToBottom(true);
+}
+
+/* ---------- State Helpers ---------- */
+
+function clearMessages() {
+  state.messages = [];
+  state.messageIds = new Set();
+}
+
+function insertMessageState(msg) {
+  const key = msg.id || `seq:${msg.seq}`;
+  if (state.messageIds.has(key)) return false;
+  state.messageIds.add(key);
+  state.messages.push(msg);
+  state.messages.sort((a, b) => a.seq - b.seq);
+  return true;
+}
+
+function messageMatchesActiveStream(msg) {
+  if (state.stream.mode === "all") return true;
+  if (state.stream.mode === "channel") {
+    return msg.channel_name === state.stream.value && !msg.recipient_session_id;
+  }
+  if (state.stream.mode === "dm") {
+    return (
+      msg.sender_session_id === state.stream.value ||
+      msg.recipient_session_id === state.stream.value
+    );
+  }
+  return true;
+}
+
+function messageMatchesFilters(msg) {
+  const query = el["filter-search"].value.trim().toLowerCase();
+  const harness = el["filter-harness"].value;
+  const msgType = el["filter-type"].value;
+
+  if (harness && (msg.sender_harness || "").toLowerCase() !== harness) return false;
+  if (msgType && msg.message_type !== msgType) return false;
+  if (query) {
+    const haystack = [
+      msg.content,
+      msg.sender_name,
+      msg.sender_harness,
+      msg.sender_session_id,
+      msg.sender_harness_session_id,
+      msg.channel_name,
+      msg.id,
+      msg.recipient_name,
+    ]
+      .filter(Boolean)
+      .join(" ")
+      .toLowerCase();
+    if (!haystack.includes(query)) return false;
+  }
+  return true;
+}
+
+/* ---------- Rendering ---------- */
+
+function renderAllLists() {
+  renderProjectMeta();
+  renderChannels();
+  renderSessions();
+  renderComposerTargets();
+  renderStreamHeader();
+  renderArtifacts();
+}
+
+function renderProjectSelector() {
+  const select = el["project-select"];
+  if (state.projects.length === 0) {
+    select.innerHTML = '<option value="">No projects — click + New</option>';
+    return;
+  }
+  select.innerHTML = state.projects
+    .map(
+      (p) =>
+        `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)} (${escapeHtml(p.slug)})</option>`
+    )
+    .join("");
+  if (state.activeProject) {
+    select.value = state.activeProject.id;
+  }
+}
+
+function renderProjectMeta() {
+  const proj = state.activeProject;
+  if (!proj) {
+    el["project-meta"].classList.add("hidden");
+    el["project-desc"].textContent = "Create a project to start coordinating agents.";
+    el["all-msg-count"].textContent = "0";
+    return;
+  }
+  el["project-meta"].classList.remove("hidden");
+  el["project-id-text"].textContent = proj.id;
+  el["project-slug-text"].textContent = proj.slug;
+  el["project-desc"].textContent = proj.description || "No description provided.";
+  el["all-msg-count"].textContent = String(proj.message_count ?? state.messages.length);
+}
+
+function renderChannels() {
+  const allBtn = el["nav-all-traffic"];
+  allBtn.classList.toggle("active", state.stream.mode === "all");
+
+  el["channel-list"].innerHTML = state.channels
+    .map((ch) => {
+      const active = state.stream.mode === "channel" && state.stream.value === ch.name;
+      return `
+        <button class="nav-item ${active ? "active" : ""}" data-channel="${escapeHtml(ch.name)}" title="${escapeHtml(ch.topic || ch.name)}">
+          <span class="nav-icon">#</span>
+          <span class="nav-label">${escapeHtml(ch.name)}</span>
+        </button>
+      `;
+    })
+    .join("");
+}
+
+function renderSessions() {
+  el["session-count-badge"].textContent = String(state.sessions.length);
+  if (state.sessions.length === 0) {
+    el["session-list"].innerHTML = '<div class="empty-hint">No sessions registered yet.</div>';
+    return;
+  }
+
+  el["session-list"].innerHTML = state.sessions
+    .map((s) => {
+      const active = state.stream.mode === "dm" && state.stream.value === s.id;
+      const harnessBadge = `<span class="harness-badge ${harnessClass(s.harness)}">${escapeHtml(s.harness)}</span>`;
+      const harnessIdBtn = s.harness_session_id
+        ? `<button type="button" class="id-pill" data-copy="${escapeHtml(s.harness_session_id)}" title="Copy Harness Session ID (${escapeHtml(s.harness_session_id)})">hs:${escapeHtml(s.harness_session_id)}</button>`
+        : "";
+      const roleLine = s.role ? `<div class="session-role">${escapeHtml(s.role)}</div>` : "";
+
+      return `
+        <div class="session-card ${active ? "active" : ""}" data-session-dm="${escapeHtml(s.id)}" title="Click to open DM stream & target @${escapeHtml(s.name)}">
+          <div class="session-top">
+            <div class="session-name-wrap">
+              <span class="status-dot status-${escapeHtml(s.status || "online")}" title="Status: ${escapeHtml(s.status || "online")}"></span>
+              <span class="session-name">${escapeHtml(s.name)}</span>
+            </div>
+            ${harnessBadge}
+          </div>
+          ${roleLine}
+          <div class="session-ids">
+            <button type="button" class="id-pill" data-copy="${escapeHtml(s.id)}" title="Copy Hub Session ID">${escapeHtml(s.id)}</button>
+            ${harnessIdBtn}
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+}
+
+function renderComposerTargets() {
+  const select = el["composer-target"];
+  const currentVal = select.value;
+  const channelOptions = state.channels.map(
+    (ch) => `<option value="channel:${escapeHtml(ch.name)}">#${escapeHtml(ch.name)}</option>`
+  );
+  if (channelOptions.length === 0) {
+    channelOptions.push('<option value="channel:general">#general</option>');
+  }
+
+  const dmOptions = state.sessions.map(
+    (s) =>
+      `<option value="dm:${escapeHtml(s.id)}">DM → @${escapeHtml(s.name)} (${escapeHtml(s.harness)})</option>`
+  );
+
+  select.innerHTML = `
+    <optgroup label="Channels">${channelOptions.join("")}</optgroup>
+    ${dmOptions.length ? `<optgroup label="Direct Messages">${dmOptions.join("")}</optgroup>` : ""}
+  `;
+
+  if (state.stream.mode === "channel" && state.stream.value) {
+    select.value = `channel:${state.stream.value}`;
+  } else if (state.stream.mode === "dm" && state.stream.value) {
+    select.value = `dm:${state.stream.value}`;
+  } else if (currentVal && [...select.options].some((o) => o.value === currentVal)) {
+    select.value = currentVal;
+  } else {
+    select.value = "channel:general";
+  }
+}
+
+function renderStreamHeader() {
+  const sessions = sessionLookupMap();
+  if (state.stream.mode === "all") {
+    el["active-stream-title"].textContent = "⚡ All Project Traffic";
+    el["active-stream-subtitle"].textContent = "Unified live feed across all channels & DMs";
+  } else if (state.stream.mode === "channel") {
+    const ch = state.channels.find((c) => c.name === state.stream.value);
+    el["active-stream-title"].textContent = `#${state.stream.value}`;
+    el["active-stream-subtitle"].textContent = ch?.topic || "Channel stream";
+  } else if (state.stream.mode === "dm") {
+    const target = sessions.get(state.stream.value);
+    el["active-stream-title"].textContent = `💬 DM · @${target?.name || state.stream.value}`;
+    el["active-stream-subtitle"].textContent = target
+      ? `${target.harness} · ${target.id}${target.harness_session_id ? ` · ${target.harness_session_id}` : ""}`
+      : "Direct message stream";
+  }
+}
+
+function renderMessages() {
+  const feed = el["message-feed"];
+  const visible = state.messages.filter(messageMatchesFilters);
+  const sessions = sessionLookupMap();
+
+  if (visible.length === 0) {
+    feed.innerHTML = "";
+    feed.appendChild(el["feed-empty"]);
+    el["feed-empty"].classList.remove("hidden");
+    return;
+  }
+
+  el["feed-empty"].classList.add("hidden");
+  feed.innerHTML = visible.map((m) => renderMessageCardHtml(m, sessions)).join("");
+}
+
+function renderMessageCardHtml(m, sessions) {
+  const isDm = Boolean(m.recipient_session_id);
+  const recipient = m.recipient_session_id ? sessions.get(m.recipient_session_id) : null;
+  const targetLabel = isDm
+    ? `DM → @${m.recipient_name || recipient?.name || m.recipient_session_id}`
+    : `#${m.channel_name || "general"}`;
+
+  const cardClasses = ["message-card"];
+  if (isDm) cardClasses.push("is-dm");
+  if (m.message_type === "blocker") cardClasses.push("is-blocker");
+  if (m.message_type === "human" || m.sender_harness === "human-ui") cardClasses.push("is-human");
+
+  const senderSessionPill = m.sender_session_id
+    ? `<button type="button" class="id-pill" data-copy="${escapeHtml(m.sender_session_id)}" title="Copy Hub Session ID">${escapeHtml(m.sender_session_id)}</button>`
+    : "";
+  const harnessSessionPill = m.sender_harness_session_id
+    ? `<button type="button" class="id-pill" data-copy="${escapeHtml(m.sender_harness_session_id)}" title="Copy Harness Session ID">hs:${escapeHtml(m.sender_harness_session_id)}</button>`
+    : "";
+
+  const ackBadge = m.requires_ack ? '<span class="ack-badge">ACK REQUIRED</span>' : "";
+  const replyLink = m.reply_to_id
+    ? `<button type="button" class="reply-ref-btn" data-jump-msg="${escapeHtml(m.reply_to_id)}">↩ replying to ${escapeHtml(m.reply_to_id)}</button>`
+    : "";
+
+  const hasMeta = m.metadata && Object.keys(m.metadata).length > 0;
+  const metaHtml = hasMeta
+    ? `<details class="msg-metadata"><summary>Metadata (${Object.keys(m.metadata).length} keys)</summary><pre>${escapeHtml(JSON.stringify(m.metadata, null, 2))}</pre></details>`
+    : "";
+
+  return `
+    <article class="${cardClasses.join(" ")}" id="msg-${escapeHtml(m.id)}" data-msg-id="${escapeHtml(m.id)}">
+      <div class="msg-header">
+        <div class="msg-sender-group">
+          <span class="msg-seq">#${escapeHtml(m.seq)}</span>
+          <span class="msg-sender-name">${escapeHtml(m.sender_name)}</span>
+          <span class="harness-badge ${harnessClass(m.sender_harness)}">${escapeHtml(m.sender_harness)}</span>
+        </div>
+        <div class="msg-meta-right">
+          <span class="msg-target ${isDm ? "dm" : ""}">${escapeHtml(targetLabel)}</span>
+          <span class="type-badge type-${escapeHtml(m.message_type)}">${escapeHtml(m.message_type)}</span>
+          ${ackBadge}
+          <span class="msg-time" title="${escapeHtml(m.created_at)}">${escapeHtml(formatTime(m.created_at))}</span>
+          <button type="button" class="btn-mini" data-reply-id="${escapeHtml(m.id)}" data-reply-sender="${escapeHtml(m.sender_name)}">↩ Reply</button>
+        </div>
+      </div>
+      ${
+        senderSessionPill || harnessSessionPill || replyLink
+          ? `<div class="msg-subbar">${senderSessionPill}${harnessSessionPill}${replyLink}</div>`
+          : ""
+      }
+      <div class="msg-content">${formatMessageContent(m.content)}</div>
+      ${metaHtml}
+    </article>
+  `;
+}
+
+function scrollFeedToBottom(force = false) {
+  if (!force && !el["toggle-autoscroll"].checked) return;
+  const feed = el["message-feed"];
+  feed.scrollTop = feed.scrollHeight;
+}
+
+function renderArtifacts() {
+  el["artifact-count-badge"].textContent = String(state.artifacts.length);
+  if (state.artifacts.length === 0) {
+    el["artifact-list"].innerHTML = '<div class="empty-hint">No blackboard artifacts yet.</div>';
+    return;
+  }
+
+  el["artifact-list"].innerHTML = state.artifacts
+    .map(
+      (a) => `
+      <div class="artifact-card" data-artifact-key="${escapeHtml(a.key)}">
+        <div class="artifact-card-top">
+          <span class="artifact-key">${escapeHtml(a.key)}</span>
+          <span class="count-pill">v${escapeHtml(a.version)}</span>
+        </div>
+        ${a.title ? `<strong>${escapeHtml(a.title)}</strong>` : ""}
+        <div class="artifact-preview">${escapeHtml(a.content)}</div>
+      </div>
+    `
+    )
+    .join("");
+}
+
+function openArtifactEditor(artifact = null) {
+  el["artifact-editor-panel"].classList.remove("hidden");
+  if (artifact) {
+    el["artifact-editor-heading"].textContent = `Edit ${artifact.key}`;
+    el["artifact-version-badge"].textContent = `v${artifact.version}`;
+    el["artifact-version-badge"].classList.remove("hidden");
+    el["artifact-key"].value = artifact.key;
+    el["artifact-key"].readOnly = true;
+    el["artifact-title"].value = artifact.title || "";
+    el["artifact-content-type"].value = artifact.content_type || "text/markdown";
+    el["artifact-content"].value = artifact.content || "";
+  } else {
+    el["artifact-editor-heading"].textContent = "New Blackboard Artifact";
+    el["artifact-version-badge"].classList.add("hidden");
+    el["artifact-key"].value = "";
+    el["artifact-key"].readOnly = false;
+    el["artifact-title"].value = "";
+    el["artifact-content-type"].value = "text/markdown";
+    el["artifact-content"].value = "";
+  }
+}
+
+function closeArtifactEditor() {
+  el["artifact-editor-panel"].classList.add("hidden");
+}
+
+/* ---------- WebSocket Real-Time Engine ---------- */
+
+function setWsStatus(status, label) {
+  const pill = el["ws-status"];
+  pill.classList.remove("connected", "disconnected");
+  if (status === "connected") pill.classList.add("connected");
+  if (status === "disconnected") pill.classList.add("disconnected");
+  pill.querySelector(".ws-label").textContent = label;
+}
+
+function connectWebSocket() {
+  clearTimeout(state.wsReconnectTimer);
+  clearInterval(state.wsPingTimer);
+  if (state.ws) {
+    try {
+      state.ws.onclose = null;
+      state.ws.close();
+    } catch {
+      // ignore close errors
+    }
+  }
+
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  const params = new URLSearchParams();
+  if (state.apiKey) params.set("api_key", state.apiKey);
+  const qs = params.toString();
+  const url = `${proto}//${location.host}/ws${qs ? `?${qs}` : ""}`;
+
+  setWsStatus("connecting", "Connecting…");
+  const ws = new WebSocket(url);
+  state.ws = ws;
+
+  ws.onopen = () => {
+    const wasReconnect = state.wsRetryMs > 1000;
+    state.wsRetryMs = 1000;
+    setWsStatus("connected", "Live WS");
+
+    state.wsPingTimer = setInterval(() => {
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ action: "ping" }));
+      }
+    }, 25000);
+
+    if (wasReconnect && state.activeProject) {
+      Promise.all([loadChannels(), loadSessions(), loadArtifacts(), loadMessages()]).catch(() => {});
+    }
+  };
+
+  ws.onmessage = (evt) => {
+    try {
+      const event = JSON.parse(evt.data);
+      handleHubEvent(event);
+    } catch {
+      // ignore malformed frames
+    }
+  };
+
+  ws.onclose = () => {
+    clearInterval(state.wsPingTimer);
+    setWsStatus("disconnected", `Reconnecting (${Math.round(state.wsRetryMs / 1000)}s)…`);
+    const delay = state.wsRetryMs;
+    state.wsRetryMs = Math.min(state.wsRetryMs * 2, 15000);
+    state.wsReconnectTimer = setTimeout(connectWebSocket, delay);
+  };
+
+  ws.onerror = () => {
+    ws.close();
+  };
+}
+
+function handleHubEvent(event) {
+  if (!event || event.event_type === "pong") return;
+
+  const { event_type, project_id, data } = event;
+
+  if (event_type === "project.created") {
+    const proj = data?.project ?? data;
+    if (proj?.id && !state.projects.some((p) => p.id === proj.id)) {
+      state.projects.push(proj);
+      renderProjectSelector();
+      if (!state.activeProject) {
+        selectProject(proj.id);
+      }
+    }
+    return;
+  }
+
+  if (event_type === "message.created") {
+    const msg = data?.message ?? data;
+    const proj = state.projects.find((p) => p.id === project_id);
+    if (proj && typeof proj.message_count === "number") {
+      proj.message_count += 1;
+    }
+
+    if (state.activeProject?.id !== project_id) return;
+
+    renderProjectMeta();
+    if (msg.channel_name && !state.channels.some((c) => c.name === msg.channel_name)) {
+      loadChannels().catch(() => {});
+    }
+    if (messageMatchesActiveStream(msg)) {
+      if (insertMessageState(msg)) {
+        renderMessages();
+        scrollFeedToBottom(false);
+      }
+    }
+    return;
+  }
+
+  if (state.activeProject?.id !== project_id) return;
+
+  if (event_type === "session.updated") {
+    const sess = data?.session ?? data;
+    if (!sess?.id) return;
+    const idx = state.sessions.findIndex((s) => s.id === sess.id);
+    if (idx >= 0) {
+      state.sessions[idx] = sess;
+    } else {
+      state.sessions.push(sess);
+    }
+    renderSessions();
+    renderComposerTargets();
+  } else if (event_type === "channel.created") {
+    const ch = data?.channel ?? data;
+    if (!ch?.name) return;
+    if (!state.channels.some((c) => c.name === ch.name)) {
+      state.channels.push(ch);
+      renderChannels();
+      renderComposerTargets();
+    }
+  } else if (event_type === "artifact.updated") {
+    const art = data?.artifact ?? data;
+    if (!art?.key) return;
+    const idx = state.artifacts.findIndex((a) => a.key === art.key);
+    if (idx >= 0) {
+      state.artifacts[idx] = art;
+    } else {
+      state.artifacts.unshift(art);
+    }
+    renderArtifacts();
+  }
+}
+
+/* ---------- Composer & Reply ---------- */
+
+function setReplyTo(msgId, senderName) {
+  state.replyToId = msgId;
+  el["reply-target-label"].textContent = `${msgId} (@${senderName})`;
+  el["reply-banner"].classList.remove("hidden");
+  el["composer-input"].focus();
+}
+
+function clearReply() {
+  state.replyToId = null;
+  el["reply-banner"].classList.add("hidden");
+}
+
+async function handleSendMessage(e) {
+  e.preventDefault();
+  if (!state.activeProject) {
+    showToast("Create or select a project first", "error");
+    return;
+  }
+
+  const content = el["composer-input"].value.trim();
+  if (!content) return;
+
+  const operatorName = el["composer-operator"].value.trim() || "human-operator";
+  localStorage.setItem(STORAGE_KEYS.OPERATOR_NAME, operatorName);
+
+  const targetVal = el["composer-target"].value || "channel:general";
+  let channelName = "general";
+  let recipientSessionId = null;
+
+  if (targetVal.startsWith("dm:")) {
+    channelName = null;
+    recipientSessionId = targetVal.slice(3);
+  } else if (targetVal.startsWith("channel:")) {
+    channelName = targetVal.slice(8);
+  }
+
+  const payload = {
+    sender_name: operatorName,
+    sender_harness: "human-ui",
+    channel_name: channelName,
+    recipient_session_id: recipientSessionId,
+    message_type: el["composer-type"].value || "human",
+    content,
+    reply_to_id: state.replyToId,
+    requires_ack: el["composer-requires-ack"].checked,
+  };
+
+  try {
+    const res = await apiFetch(
+      `/api/v1/projects/${encodeURIComponent(state.activeProject.id)}/messages`,
+      { method: "POST", body: JSON.stringify(payload) }
+    );
+    const created = res?.message ?? res;
+    el["composer-input"].value = "";
+    el["composer-requires-ack"].checked = false;
+    clearReply();
+
+    if (created && messageMatchesActiveStream(created)) {
+      if (insertMessageState(created)) {
+        renderMessages();
+        scrollFeedToBottom(true);
+      }
+    }
+  } catch (err) {
+    showToast(`Send failed: ${err.message}`, "error");
+  }
+}
+
+/* ---------- Ingest Workflow ---------- */
+
+function parseTranscriptLines(rawText, defaultChannel) {
+  const lines = rawText
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  const messages = [];
+  for (const line of lines) {
+    // Match [harness:agent] content OR [agent] content
+    const bracketMatch = line.match(/^\[([^\]]+)\]\s+(.+)$/);
+    if (bracketMatch) {
+      const header = bracketMatch[1].trim();
+      const content = bracketMatch[2].trim();
+      const colonIdx = header.indexOf(":");
+      let senderHarness = "ingested";
+      let senderName = header;
+      if (colonIdx > 0) {
+        senderHarness = header.slice(0, colonIdx).trim().toLowerCase();
+        senderName = header.slice(colonIdx + 1).trim() || senderHarness;
+      }
+      messages.push({
+        sender_name: senderName,
+        sender_harness: senderHarness,
+        channel_name: defaultChannel,
+        message_type: "ingested",
+        content,
+      });
+      continue;
+    }
+
+    // Fallback: "agent_name: content"
+    const colonMatch = line.match(/^([a-zA-Z0-9._-]{2,48}):\s+(.+)$/);
+    if (colonMatch) {
+      messages.push({
+        sender_name: colonMatch[1],
+        sender_harness: "ingested",
+        channel_name: defaultChannel,
+        message_type: "ingested",
+        content: colonMatch[2].trim(),
+      });
+    }
+  }
+  return messages;
+}
+
+function parseJsonOrJsonl(rawText) {
+  const trimmed = rawText.trim();
+  if (!trimmed) throw new Error("Input is empty");
+
+  if (trimmed.startsWith("[")) {
+    const arr = JSON.parse(trimmed);
+    if (!Array.isArray(arr)) throw new Error("Expected a JSON array of messages");
+    return { messages: arr };
+  }
+
+  if (trimmed.startsWith("{")) {
+    // Try single JSON object first (IngestBatchRequest or single MessageSend)
+    try {
+      const obj = JSON.parse(trimmed);
+      if (Array.isArray(obj.messages)) {
+        return obj;
+      }
+      return { messages: [obj] };
+    } catch {
+      // Fall through to JSONL parsing
+    }
+  }
+
+  // JSONL: one JSON object per line
+  const items = trimmed
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line, idx) => {
+      try {
+        return JSON.parse(line);
+      } catch (err) {
+        throw new Error(`Invalid JSONL on line ${idx + 1}: ${err.message}`);
+      }
+    });
+  return { messages: items };
+}
+
+function updateLinesPreview() {
+  const defaultChannel = el["ingest-default-channel"].value.trim() || "general";
+  const parsed = parseTranscriptLines(el["ingest-lines-input"].value, defaultChannel);
+  el["ingest-lines-preview"].textContent = `${parsed.length} valid line${parsed.length === 1 ? "" : "s"} parsed`;
+}
+
+async function handleSubmitIngest() {
+  if (!state.activeProject) {
+    showToast("Select or create a project first", "error");
+    return;
+  }
+
+  const banner = el["ingest-result"];
+  banner.classList.add("hidden");
+  banner.classList.remove("success", "error");
+
+  const defaultChannel = el["ingest-default-channel"].value.trim() || "general";
+  const autoRegister = el["ingest-auto-register"].checked;
+
+  try {
+    let payload;
+    if (state.ingestTab === "json") {
+      const parsed = parseJsonOrJsonl(el["ingest-json-input"].value);
+      payload = {
+        auto_register_sessions: parsed.auto_register_sessions ?? autoRegister,
+        default_channel: parsed.default_channel || defaultChannel,
+        messages: parsed.messages,
+      };
+    } else {
+      const messages = parseTranscriptLines(el["ingest-lines-input"].value, defaultChannel);
+      if (messages.length === 0) {
+        throw new Error("No valid transcript lines found. Use [harness:agent] message.");
+      }
+      payload = {
+        auto_register_sessions: autoRegister,
+        default_channel: defaultChannel,
+        messages,
+      };
+    }
+
+    const res = await apiFetch(
+      `/api/v1/projects/${encodeURIComponent(state.activeProject.id)}/messages/ingest`,
+      { method: "POST", body: JSON.stringify(payload) }
+    );
+
+    banner.textContent = `Ingested ${res.ingested_count} message(s) and registered ${res.created_sessions?.length ?? 0} new session(s).`;
+    banner.classList.add("success");
+    banner.classList.remove("hidden");
+
+    await Promise.all([loadChannels(), loadSessions(), loadMessages()]);
+  } catch (err) {
+    banner.textContent = `Ingest failed: ${err.message}`;
+    banner.classList.add("error");
+    banner.classList.remove("hidden");
+  }
+}
+
+/* ---------- Connect MCP Snippets ---------- */
+
+function renderMcpSnippets() {
+  const origin = window.location.origin;
+  const mcpUrl = `${origin}/mcp`;
+  const openapiUrl = `${origin}/openapi.json`;
+  const projectHint = state.activeProject?.slug || "my-project";
+  const keyHeaderNote = state.apiKey
+    ? `,\n      "headers": { "X-API-Key": "${state.apiKey}" }`
+    : "";
+
+  const snippets = {
+    claude: [
+      {
+        title: "Claude Code CLI (Streamable HTTP — Recommended)",
+        code: `claude mcp add --transport http agent-hub ${mcpUrl}`,
+      },
+      {
+        title: "Claude Code (.mcp.json project config)",
+        code: JSON.stringify(
+          {
+            mcpServers: {
+              "agent-hub": {
+                type: "http",
+                url: mcpUrl,
+                ...(state.apiKey ? { headers: { "X-API-Key": state.apiKey } } : {}),
+              },
+            },
+          },
+          null,
+          2
+        ),
+      },
+    ],
+    antigravity: [
+      {
+        title: "Gemini Antigravity (~/.gemini/antigravity/mcp_config.json — Streamable HTTP)",
+        code: `{
+  "mcpServers": {
+    "agent-hub": {
+      "serverUrl": "${mcpUrl}"${keyHeaderNote}
+    }
+  }
+}`,
+      },
+      {
+        title: "Stdio Bridge Option (agent-hub-stdio)",
+        code: JSON.stringify(
+          {
+            mcpServers: {
+              "agent-hub": {
+                command: "agent-hub-stdio",
+                env: {
+                  HUB_BASE_URL: origin,
+                  ...(state.apiKey ? { HUB_API_KEY: state.apiKey } : {}),
+                },
+              },
+            },
+          },
+          null,
+          2
+        ),
+      },
+    ],
+    opencode: [
+      {
+        title: "OpenCode (opencode.json remote MCP config)",
+        code: JSON.stringify(
+          {
+            $schema: "https://opencode.ai/config.json",
+            mcp: {
+              "agent-hub": {
+                type: "remote",
+                url: mcpUrl,
+                enabled: true,
+                ...(state.apiKey ? { headers: { "X-API-Key": state.apiKey } } : {}),
+              },
+            },
+          },
+          null,
+          2
+        ),
+      },
+    ],
+    chatgpt: [
+      {
+        title: "ChatGPT Remote MCP / Developer Mode URL",
+        code: mcpUrl,
+      },
+      {
+        title: "Custom GPT Actions — OpenAPI Schema URL",
+        code: `${openapiUrl}\n\n# Active Project Reference: ${projectHint}\n# Start with register_session(project_ref="${projectHint}", harness="chatgpt", name="chatgpt-planner")`,
+      },
+    ],
+  };
+
+  const list = snippets[state.mcpTab] || snippets.claude;
+  el["mcp-snippets"].innerHTML = list
+    .map(
+      (item, idx) => `
+      <div class="snippet-card">
+        <div class="snippet-header">
+          <span>${escapeHtml(item.title)}</span>
+          <button type="button" class="btn-mini" data-copy-snippet="${idx}">Copy</button>
+        </div>
+        <pre>${escapeHtml(item.code)}</pre>
+      </div>
+    `
+    )
+    .join("");
+
+  el["mcp-snippets"].querySelectorAll("[data-copy-snippet]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const idx = Number(btn.getAttribute("data-copy-snippet"));
+      copyText(list[idx].code, "Snippet copied");
+    });
+  });
+}
+
+/* ---------- Event Wiring ---------- */
+
+function bindEvents() {
+  // Mobile / rail toggles
+  el["btn-toggle-left"].addEventListener("click", () => {
+    el["left-rail"].classList.toggle("open");
+  });
+  el["btn-toggle-right"].addEventListener("click", () => {
+    el.workspace.classList.toggle("right-collapsed");
+  });
+  el["btn-close-right"].addEventListener("click", () => {
+    el.workspace.classList.add("right-collapsed");
+  });
+
+  // Project selection & copy chips
+  el["project-select"].addEventListener("change", (e) => {
+    if (e.target.value) selectProject(e.target.value);
+  });
+  el["copy-project-id"].addEventListener("click", () => {
+    if (state.activeProject) copyText(state.activeProject.id, "Project ID copied");
+  });
+  el["copy-project-slug"].addEventListener("click", () => {
+    if (state.activeProject) copyText(state.activeProject.slug, "Project slug copied");
+  });
+
+  // Stream selection: All Traffic & Channels
+  el["nav-all-traffic"].addEventListener("click", async () => {
+    state.stream = { mode: "all", value: null };
+    renderChannels();
+    renderSessions();
+    renderStreamHeader();
+    await loadMessages();
+  });
+
+  el["channel-list"].addEventListener("click", async (e) => {
+    const btn = e.target.closest("[data-channel]");
+    if (!btn) return;
+    state.stream = { mode: "channel", value: btn.getAttribute("data-channel") };
+    renderChannels();
+    renderSessions();
+    renderComposerTargets();
+    renderStreamHeader();
+    await loadMessages();
+  });
+
+  // Session clicks (DM view vs copy ID)
+  el["session-list"].addEventListener("click", async (e) => {
+    const copyBtn = e.target.closest("[data-copy]");
+    if (copyBtn) {
+      e.stopPropagation();
+      copyText(copyBtn.getAttribute("data-copy"), "Session ID copied");
+      return;
+    }
+    const card = e.target.closest("[data-session-dm]");
+    if (!card) return;
+    const sessionId = card.getAttribute("data-session-dm");
+    state.stream = { mode: "dm", value: sessionId };
+    renderChannels();
+    renderSessions();
+    renderComposerTargets();
+    renderStreamHeader();
+    await loadMessages();
+  });
+
+  // Message feed interactions (Reply, Copy ID, Jump to reply target)
+  el["message-feed"].addEventListener("click", (e) => {
+    const copyBtn = e.target.closest("[data-copy]");
+    if (copyBtn) {
+      copyText(copyBtn.getAttribute("data-copy"), "Copied");
+      return;
+    }
+    const replyBtn = e.target.closest("[data-reply-id]");
+    if (replyBtn) {
+      setReplyTo(
+        replyBtn.getAttribute("data-reply-id"),
+        replyBtn.getAttribute("data-reply-sender")
+      );
+      return;
+    }
+    const jumpBtn = e.target.closest("[data-jump-msg]");
+    if (jumpBtn) {
+      const targetId = jumpBtn.getAttribute("data-jump-msg");
+      const targetEl = document.getElementById(`msg-${targetId}`);
+      if (targetEl) {
+        targetEl.scrollIntoView({ behavior: "smooth", block: "center" });
+        targetEl.classList.add("highlight");
+        setTimeout(() => targetEl.classList.remove("highlight"), 1800);
+      } else {
+        showToast(`Message ${targetId} is outside current filter/view`, "info");
+      }
+    }
+  });
+
+  // Stream Filters
+  el["filter-search"].addEventListener("input", renderMessages);
+  el["filter-harness"].addEventListener("change", renderMessages);
+  el["filter-type"].addEventListener("change", renderMessages);
+  el["btn-refresh-stream"].addEventListener("click", loadMessages);
+
+  // Composer
+  el["btn-clear-reply"].addEventListener("click", clearReply);
+  el["composer-form"].addEventListener("submit", handleSendMessage);
+  el["composer-input"].addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && (!e.shiftKey || e.ctrlKey || e.metaKey)) {
+      e.preventDefault();
+      el["composer-form"].requestSubmit();
+    }
+  });
+
+  // Artifacts
+  el["btn-new-artifact"].addEventListener("click", () => openArtifactEditor(null));
+  el["btn-cancel-artifact"].addEventListener("click", closeArtifactEditor);
+  el["artifact-list"].addEventListener("click", (e) => {
+    const card = e.target.closest("[data-artifact-key]");
+    if (!card) return;
+    const key = card.getAttribute("data-artifact-key");
+    const art = state.artifacts.find((a) => a.key === key);
+    if (art) openArtifactEditor(art);
+  });
+  el["artifact-form"].addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!state.activeProject) return;
+    const payload = {
+      key: el["artifact-key"].value.trim(),
+      title: el["artifact-title"].value.trim(),
+      content_type: el["artifact-content-type"].value,
+      content: el["artifact-content"].value,
+    };
+    try {
+      const saved = await apiFetch(
+        `/api/v1/projects/${encodeURIComponent(state.activeProject.id)}/artifacts`,
+        { method: "PUT", body: JSON.stringify(payload) }
+      );
+      closeArtifactEditor();
+      const idx = state.artifacts.findIndex((a) => a.key === saved.key);
+      if (idx >= 0) state.artifacts[idx] = saved;
+      else state.artifacts.unshift(saved);
+      renderArtifacts();
+      showToast(`Saved artifact "${saved.key}" (v${saved.version})`, "success");
+    } catch (err) {
+      showToast(`Artifact save failed: ${err.message}`, "error");
+    }
+  });
+
+  // Modals close buttons
+  document.querySelectorAll("[data-close]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.getElementById(btn.getAttribute("data-close")).close();
+    });
+  });
+
+  // New Project Modal
+  el["btn-new-project"].addEventListener("click", () => {
+    el["form-new-project"].reset();
+    el["modal-project"].showModal();
+  });
+  el["form-new-project"].addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const payload = {
+      name: el["new-project-name"].value.trim(),
+      slug: el["new-project-slug"].value.trim() || null,
+      description: el["new-project-desc"].value.trim(),
+    };
+    try {
+      const created = await apiFetch("/api/v1/projects", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      el["modal-project"].close();
+      await loadProjects(created.id);
+      showToast(`Created project ${created.name}`, "success");
+    } catch (err) {
+      showToast(`Project creation failed: ${err.message}`, "error");
+    }
+  });
+
+  // New Channel Modal
+  el["btn-new-channel"].addEventListener("click", () => {
+    if (!state.activeProject) {
+      showToast("Select or create a project first", "error");
+      return;
+    }
+    el["form-new-channel"].reset();
+    el["modal-channel"].showModal();
+  });
+  el["form-new-channel"].addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!state.activeProject) return;
+    const payload = {
+      name: el["new-channel-name"].value.trim(),
+      topic: el["new-channel-topic"].value.trim(),
+    };
+    try {
+      const ch = await apiFetch(
+        `/api/v1/projects/${encodeURIComponent(state.activeProject.id)}/channels`,
+        { method: "POST", body: JSON.stringify(payload) }
+      );
+      el["modal-channel"].close();
+      await loadChannels();
+      state.stream = { mode: "channel", value: ch.name };
+      renderChannels();
+      renderComposerTargets();
+      renderStreamHeader();
+      await loadMessages();
+      showToast(`Created #${ch.name}`, "success");
+    } catch (err) {
+      showToast(`Channel creation failed: ${err.message}`, "error");
+    }
+  });
+
+  // Ingest Modal
+  el["btn-ingest"].addEventListener("click", () => {
+    el["ingest-result"].classList.add("hidden");
+    el["modal-ingest"].showModal();
+  });
+  document.querySelectorAll("[data-ingest-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.ingestTab = btn.getAttribute("data-ingest-tab");
+      document
+        .querySelectorAll("[data-ingest-tab]")
+        .forEach((b) => b.classList.toggle("active", b === btn));
+      el["ingest-pane-json"].classList.toggle("hidden", state.ingestTab !== "json");
+      el["ingest-pane-lines"].classList.toggle("hidden", state.ingestTab !== "lines");
+    });
+  });
+  el["ingest-file-input"].addEventListener("change", async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    el["ingest-json-input"].value = await file.text();
+  });
+  el["btn-load-sample-json"].addEventListener("click", () => {
+    el["ingest-json-input"].value = JSON.stringify(SAMPLE_INGEST_MESSAGES, null, 2);
+  });
+  el["btn-load-sample-lines"].addEventListener("click", () => {
+    el["ingest-lines-input"].value = SAMPLE_TRANSCRIPT_LINES;
+    updateLinesPreview();
+  });
+  el["ingest-lines-input"].addEventListener("input", updateLinesPreview);
+  el["ingest-default-channel"].addEventListener("input", updateLinesPreview);
+  el["btn-submit-ingest"].addEventListener("click", handleSubmitIngest);
+
+  // Connect MCP Modal
+  el["btn-connect-mcp"].addEventListener("click", () => {
+    renderMcpSnippets();
+    el["modal-mcp"].showModal();
+  });
+  document.querySelectorAll("[data-mcp-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.mcpTab = btn.getAttribute("data-mcp-tab");
+      document
+        .querySelectorAll("[data-mcp-tab]")
+        .forEach((b) => b.classList.toggle("active", b === btn));
+      renderMcpSnippets();
+    });
+  });
+
+  // Settings Modal
+  el["btn-settings"].addEventListener("click", () => {
+    el["settings-api-key"].value = state.apiKey;
+    el["settings-health-status"].textContent = "";
+    el["modal-settings"].showModal();
+  });
+  el["btn-clear-api-key"].addEventListener("click", () => {
+    el["settings-api-key"].value = "";
+  });
+  el["form-settings"].addEventListener("submit", async (e) => {
+    e.preventDefault();
+    state.apiKey = el["settings-api-key"].value.trim();
+    if (state.apiKey) localStorage.setItem(STORAGE_KEYS.API_KEY, state.apiKey);
+    else localStorage.removeItem(STORAGE_KEYS.API_KEY);
+
+    try {
+      const health = await apiFetch("/api/v1/health");
+      await apiFetch("/api/v1/projects");
+      el["settings-health-status"].textContent = `Connected: ${health.status} (v${health.version})`;
+      el["modal-settings"].close();
+      connectWebSocket();
+      await loadProjects();
+      showToast("Hub settings updated", "success");
+    } catch (err) {
+      el["settings-health-status"].textContent = `Auth/Health check failed: ${err.message}`;
+    }
+  });
+}
+
+/* ---------- Boot ---------- */
+
+async function init() {
+  cacheElements();
+  const savedOp = localStorage.getItem(STORAGE_KEYS.OPERATOR_NAME);
+  if (savedOp) el["composer-operator"].value = savedOp;
+
+  bindEvents();
+  connectWebSocket();
+  await loadProjects();
+}
+
+document.addEventListener("DOMContentLoaded", init);

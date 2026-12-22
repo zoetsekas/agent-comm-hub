@@ -1,0 +1,16 @@
+services:
+  agent-hub:
+    build: .
+    container_name: agent-comm-hub
+    ports:
+      - "${HUB_HOST_PORT:-8000}:8000"
+    volumes:
+      - agent_hub_data:/data
+    environment:
+      - HUB_DB_PATH=/data/agent_hub.db
+      - HUB_LOG_LEVEL=INFO
+      - HUB_API_KEY=${HUB_API_KEY:-}
+    restart: unless-stopped
+
+volumes:
+  agent_hub_data:

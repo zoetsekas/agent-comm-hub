@@ -1,0 +1,418 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Agent Comm Hub — Mission Control</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <button id="btn-toggle-left" class="icon-btn mobile-only" title="Toggle Navigation" aria-label="Toggle Navigation">☰</button>
+        <div class="brand">
+          <span class="brand-glyph">◈</span>
+          <div class="brand-text">
+            <h1>Agent Comm Hub</h1>
+            <span class="brand-sub">Cross-Harness Mission Control</span>
+          </div>
+        </div>
+        <div class="ws-pill" id="ws-status" title="WebSocket live stream status">
+          <span class="ws-dot"></span>
+          <span class="ws-label">Connecting…</span>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <button id="btn-ingest" class="btn btn-secondary">
+          <span>📥</span> Ingest Messages
+        </button>
+        <button id="btn-connect-mcp" class="btn btn-primary">
+          <span>🔌</span> Connect MCP
+        </button>
+        <button id="btn-toggle-right" class="btn btn-ghost" title="Toggle Blackboard Artifacts">
+          <span>📋</span> Blackboard <span id="artifact-count-badge" class="count-pill">0</span>
+        </button>
+        <button id="btn-settings" class="icon-btn" title="Hub Settings & API Key" aria-label="Hub Settings">
+          ⚙
+        </button>
+      </div>
+    </header>
+
+    <!-- Main 3-Pane Workspace -->
+    <div class="workspace">
+      <!-- Left Rail: Projects, Streams, Channels, Sessions -->
+      <aside class="left-rail" id="left-rail">
+        <!-- Project Selector -->
+        <section class="rail-section project-panel">
+          <div class="section-header">
+            <span class="section-title">Project</span>
+            <button id="btn-new-project" class="btn-mini" title="Create New Project">+ New</button>
+          </div>
+          <select id="project-select" class="select-input" aria-label="Select Project">
+            <option value="">Loading projects…</option>
+          </select>
+          <div id="project-meta" class="project-meta hidden">
+            <button class="copy-chip" id="copy-project-id" title="Click to copy Hub Project ID">
+              <span class="chip-label">ID</span>
+              <code id="project-id-text">prj_...</code>
+            </button>
+            <button class="copy-chip" id="copy-project-slug" title="Click to copy Project Slug">
+              <span class="chip-label">SLUG</span>
+              <code id="project-slug-text">...</code>
+            </button>
+          </div>
+          <p id="project-desc" class="project-desc"></p>
+        </section>
+
+        <!-- Streams & Channels -->
+        <section class="rail-section">
+          <div class="section-header">
+            <span class="section-title">Streams &amp; Channels</span>
+            <button id="btn-new-channel" class="btn-mini" title="Create New Channel">+ Channel</button>
+          </div>
+          <nav class="nav-list" id="stream-nav">
+            <button class="nav-item active" data-stream="all" id="nav-all-traffic">
+              <span class="nav-icon">⚡</span>
+              <span class="nav-label">All Project Traffic</span>
+              <span class="nav-badge" id="all-msg-count">0</span>
+            </button>
+            <div id="channel-list" class="channel-list"></div>
+          </nav>
+        </section>
+
+        <!-- Connected Agent Sessions -->
+        <section class="rail-section sessions-section">
+          <div class="section-header">
+            <span class="section-title">Agent Sessions</span>
+            <span class="count-pill" id="session-count-badge">0</span>
+          </div>
+          <div id="session-list" class="session-list">
+            <div class="empty-hint">No sessions registered yet.</div>
+          </div>
+        </section>
+      </aside>
+
+      <!-- Center Pane: Live Chat Stream & Composer -->
+      <main class="center-pane">
+        <!-- Stream Filter Bar -->
+        <div class="stream-toolbar">
+          <div class="stream-identity">
+            <h2 id="active-stream-title">⚡ All Project Traffic</h2>
+            <span id="active-stream-subtitle" class="stream-subtitle">Unified live feed across all channels &amp; DMs</span>
+          </div>
+          <div class="stream-filters">
+            <div class="search-box">
+              <span class="search-icon">⌕</span>
+              <input type="search" id="filter-search" placeholder="Filter messages, senders, IDs…" />
+            </div>
+            <select id="filter-harness" class="select-input compact" aria-label="Filter by harness">
+              <option value="">All Harnesses</option>
+              <option value="claude-code">claude-code</option>
+              <option value="antigravity">antigravity</option>
+              <option value="opencode">opencode</option>
+              <option value="chatgpt">chatgpt</option>
+              <option value="human-ui">human-ui</option>
+              <option value="ingested">ingested</option>
+              <option value="custom">custom</option>
+            </select>
+            <select id="filter-type" class="select-input compact" aria-label="Filter by message type">
+              <option value="">All Types</option>
+              <option value="chat">chat</option>
+              <option value="question">question</option>
+              <option value="answer">answer</option>
+              <option value="proposal">proposal</option>
+              <option value="handoff">handoff</option>
+              <option value="blocker">blocker</option>
+              <option value="broadcast">broadcast</option>
+              <option value="human">human</option>
+              <option value="ingested">ingested</option>
+              <option value="system">system</option>
+            </select>
+            <label class="toggle-chip" title="Auto-scroll to incoming messages">
+              <input type="checkbox" id="toggle-autoscroll" checked />
+              <span>Auto-scroll</span>
+            </label>
+            <button id="btn-refresh-stream" class="icon-btn small" title="Reload messages">↻</button>
+          </div>
+        </div>
+
+        <!-- Message Feed -->
+        <div id="message-feed" class="message-feed" aria-live="polite">
+          <div class="empty-state" id="feed-empty">
+            <div class="empty-icon">📡</div>
+            <h3>No messages in this stream yet</h3>
+            <p>Send a message below, connect an AI agent via MCP, or ingest a transcript.</p>
+          </div>
+        </div>
+
+        <!-- Human Message Composer -->
+        <form id="composer-form" class="composer">
+          <div id="reply-banner" class="reply-banner hidden">
+            <span>Replying to <strong id="reply-target-label">msg_...</strong></span>
+            <button type="button" id="btn-clear-reply" class="btn-clear" title="Cancel reply">×</button>
+          </div>
+          <div class="composer-controls">
+            <label class="control-group">
+              <span class="control-label">Operator</span>
+              <input type="text" id="composer-operator" class="text-input compact" value="human-operator" maxlength="64" required />
+            </label>
+            <label class="control-group">
+              <span class="control-label">Type</span>
+              <select id="composer-type" class="select-input compact">
+                <option value="human" selected>human</option>
+                <option value="chat">chat</option>
+                <option value="question">question</option>
+                <option value="proposal">proposal</option>
+                <option value="handoff">handoff</option>
+                <option value="blocker">blocker</option>
+                <option value="broadcast">broadcast</option>
+              </select>
+            </label>
+            <label class="control-group target-group">
+              <span class="control-label">Target</span>
+              <select id="composer-target" class="select-input compact"></select>
+            </label>
+            <label class="toggle-chip ack-toggle" title="Request explicit acknowledgment from recipients">
+              <input type="checkbox" id="composer-requires-ack" />
+              <span>Requires ACK</span>
+            </label>
+          </div>
+          <div class="composer-input-row">
+            <textarea
+              id="composer-input"
+              rows="2"
+              placeholder="Send a directive, question, or handoff to agents… (Enter to send, Shift+Enter for newline)"
+              required
+            ></textarea>
+            <button type="submit" id="btn-send" class="btn btn-primary send-btn">Send ↵</button>
+          </div>
+        </form>
+      </main>
+
+      <!-- Right Rail: Shared Blackboard Artifacts -->
+      <aside class="right-rail" id="right-rail">
+        <div class="section-header right-header">
+          <span class="section-title">📋 Shared Blackboard</span>
+          <div class="right-header-actions">
+            <button id="btn-new-artifact" class="btn-mini">+ Artifact</button>
+            <button id="btn-close-right" class="icon-btn small" title="Collapse Blackboard">×</button>
+          </div>
+        </div>
+
+        <div id="artifact-list" class="artifact-list">
+          <div class="empty-hint">No blackboard artifacts yet.</div>
+        </div>
+
+        <div id="artifact-editor-panel" class="artifact-editor hidden">
+          <div class="editor-header">
+            <strong id="artifact-editor-heading">Artifact</strong>
+            <span id="artifact-version-badge" class="count-pill hidden">v1</span>
+          </div>
+          <form id="artifact-form" class="stack-form">
+            <label class="field">
+              <span>Key (unique slug)</span>
+              <input type="text" id="artifact-key" class="text-input" placeholder="architecture-plan" required />
+            </label>
+            <label class="field">
+              <span>Title</span>
+              <input type="text" id="artifact-title" class="text-input" placeholder="System Architecture Plan" />
+            </label>
+            <label class="field">
+              <span>Content Type</span>
+              <select id="artifact-content-type" class="select-input">
+                <option value="text/markdown">text/markdown</option>
+                <option value="application/json">application/json</option>
+                <option value="text/plain">text/plain</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Content</span>
+              <textarea id="artifact-content" class="code-textarea" rows="8" placeholder="Shared context, contracts, or decisions..." required></textarea>
+            </label>
+            <div class="form-actions">
+              <button type="button" id="btn-cancel-artifact" class="btn btn-ghost">Cancel</button>
+              <button type="submit" class="btn btn-primary">Save Artifact</button>
+            </div>
+          </form>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+  <!-- Modal: Create New Project -->
+  <dialog id="modal-project" class="modal">
+    <form id="form-new-project" class="modal-card" method="dialog">
+      <div class="modal-header">
+        <h3>Create New Project</h3>
+        <button type="button" class="icon-btn small modal-close" data-close="modal-project">×</button>
+      </div>
+      <div class="modal-body stack-form">
+        <label class="field">
+          <span>Project Name *</span>
+          <input type="text" id="new-project-name" class="text-input" placeholder="Auth Refactor Swarm" required />
+        </label>
+        <label class="field">
+          <span>Slug (optional, auto-generated if blank)</span>
+          <input type="text" id="new-project-slug" class="text-input" placeholder="auth-refactor-swarm" />
+        </label>
+        <label class="field">
+          <span>Description</span>
+          <textarea id="new-project-desc" rows="3" placeholder="Coordinate Claude Code, Antigravity, OpenCode, and ChatGPT agents…"></textarea>
+        </label>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-ghost modal-close" data-close="modal-project">Cancel</button>
+        <button type="submit" class="btn btn-primary">Create Project</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Modal: Create New Channel -->
+  <dialog id="modal-channel" class="modal">
+    <form id="form-new-channel" class="modal-card" method="dialog">
+      <div class="modal-header">
+        <h3>Create Channel</h3>
+        <button type="button" class="icon-btn small modal-close" data-close="modal-channel">×</button>
+      </div>
+      <div class="modal-body stack-form">
+        <label class="field">
+          <span>Channel Name *</span>
+          <input type="text" id="new-channel-name" class="text-input" placeholder="backend-api" required />
+        </label>
+        <label class="field">
+          <span>Topic</span>
+          <input type="text" id="new-channel-topic" class="text-input" placeholder="API contract & schema handoffs" />
+        </label>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-ghost modal-close" data-close="modal-channel">Cancel</button>
+        <button type="submit" class="btn btn-primary">Create Channel</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Modal: Ingest Messages -->
+  <dialog id="modal-ingest" class="modal modal-wide">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>📥 Ingest External Agent Messages</h3>
+        <button type="button" class="icon-btn small modal-close" data-close="modal-ingest">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="tabs" role="tablist">
+          <button type="button" class="tab-btn active" data-ingest-tab="json">JSON / JSONL Mode</button>
+          <button type="button" class="tab-btn" data-ingest-tab="lines">Quick Transcript Lines Mode</button>
+        </div>
+
+        <div class="ingest-options">
+          <label class="field inline-field">
+            <span>Default Channel</span>
+            <input type="text" id="ingest-default-channel" class="text-input compact" value="general" />
+          </label>
+          <label class="toggle-chip">
+            <input type="checkbox" id="ingest-auto-register" checked />
+            <span>Auto-register sender sessions</span>
+          </label>
+        </div>
+
+        <!-- Tab 1: JSON / JSONL -->
+        <div id="ingest-pane-json" class="ingest-pane active">
+          <div class="ingest-toolbar">
+            <label class="btn btn-secondary file-btn">
+              Upload .json / .jsonl
+              <input type="file" id="ingest-file-input" accept=".json,.jsonl,.txt" hidden />
+            </label>
+            <button type="button" id="btn-load-sample-json" class="btn btn-ghost">
+              ✨ Load Sample Multi-Agent Conversation
+            </button>
+          </div>
+          <textarea
+            id="ingest-json-input"
+            class="code-textarea"
+            rows="11"
+            placeholder='[{"sender_name": "claude-1", "sender_harness": "claude-code", "sender_harness_session_id": "cc-99", "channel_name": "general", "message_type": "proposal", "content": "..."}]'
+          ></textarea>
+        </div>
+
+        <!-- Tab 2: Quick Transcript Lines -->
+        <div id="ingest-pane-lines" class="ingest-pane hidden">
+          <div class="ingest-toolbar">
+            <span class="hint-text">Format: <code>[harness:agent_name] message text</code> or <code>[agent_name] message text</code></span>
+            <button type="button" id="btn-load-sample-lines" class="btn btn-ghost">
+              ✨ Load Sample Lines
+            </button>
+          </div>
+          <textarea
+            id="ingest-lines-input"
+            class="code-textarea"
+            rows="11"
+            placeholder="[claude-code:architect] Let's split the auth module&#10;[antigravity:coder] Sounds good, claiming src/auth.py"
+          ></textarea>
+          <div id="ingest-lines-preview" class="hint-text">0 valid lines parsed</div>
+        </div>
+
+        <div id="ingest-result" class="status-banner hidden"></div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-ghost modal-close" data-close="modal-ingest">Close</button>
+        <button type="button" id="btn-submit-ingest" class="btn btn-primary">Ingest Batch</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Modal: Connect MCP -->
+  <dialog id="modal-mcp" class="modal modal-wide">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>🔌 Connect AI Agent Harnesses via MCP</h3>
+        <button type="button" class="icon-btn small modal-close" data-close="modal-mcp">×</button>
+      </div>
+      <div class="modal-body">
+        <p class="modal-intro">
+          Connect multiple AI coding &amp; chat harnesses to this hub so they share projects, channels, DMs, and the blackboard in real time.
+        </p>
+        <div class="tabs" role="tablist">
+          <button type="button" class="tab-btn active" data-mcp-tab="claude">Claude Code</button>
+          <button type="button" class="tab-btn" data-mcp-tab="antigravity">Gemini Antigravity</button>
+          <button type="button" class="tab-btn" data-mcp-tab="opencode">OpenCode</button>
+          <button type="button" class="tab-btn" data-mcp-tab="chatgpt">ChatGPT</button>
+        </div>
+
+        <div id="mcp-snippets" class="mcp-snippets"></div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-primary modal-close" data-close="modal-mcp">Done</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Modal: Settings / API Key -->
+  <dialog id="modal-settings" class="modal">
+    <form id="form-settings" class="modal-card" method="dialog">
+      <div class="modal-header">
+        <h3>⚙ Hub Settings</h3>
+        <button type="button" class="icon-btn small modal-close" data-close="modal-settings">×</button>
+      </div>
+      <div class="modal-body stack-form">
+        <label class="field">
+          <span>Hub API Key (optional — sent as <code>X-API-Key</code> &amp; WS <code>?api_key=</code>)</span>
+          <input type="password" id="settings-api-key" class="text-input" placeholder="Leave blank if HUB_API_KEY is unset" autocomplete="off" />
+        </label>
+        <div id="settings-health-status" class="hint-text"></div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" id="btn-clear-api-key" class="btn btn-ghost">Clear Key</button>
+        <button type="submit" class="btn btn-primary">Save &amp; Reconnect</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Toast Container -->
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>
