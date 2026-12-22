@@ -3,20 +3,26 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
 import json
 import logging
+import mimetypes
 import sqlite3
 from pathlib import Path
 
 import aiosqlite
 
 from agent_hub.models import (
+    AgentGroup,
     AgentSession,
     Artifact,
     ArtifactUpsert,
     Channel,
     ChannelCreate,
     ConflictError,
+    FileDownloadResponse,
+    GroupUpsert,
     HubError,
     InboxResponse,
     IngestBatchRequest,
@@ -26,10 +32,14 @@ from agent_hub.models import (
     NotFoundError,
     Project,
     ProjectCreate,
+    ProjectFile,
+    RoutingMode,
     SessionRegister,
     SessionStatus,
+    ValidationError,
     generate_id,
     normalize_harness,
+    sanitize_filename,
     slugify,
     utc_now_iso,
 )
@@ -92,6 +102,9 @@ CREATE TABLE IF NOT EXISTS messages (
     reply_to_id TEXT,
     requires_ack INTEGER NOT NULL DEFAULT 0,
     metadata_json TEXT NOT NULL DEFAULT '{}',
+    has_explicit_targets INTEGER NOT NULL DEFAULT 0,
+    routing_mode TEXT NOT NULL DEFAULT 'room_broadcast',
+    target_group_names_json TEXT NOT NULL DEFAULT '[]',
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_messages_project_seq
@@ -100,6 +113,67 @@ CREATE INDEX IF NOT EXISTS idx_messages_project_channel_seq
     ON messages(project_id, channel_name, seq);
 CREATE INDEX IF NOT EXISTS idx_messages_recipient_seq
     ON messages(project_id, recipient_session_id, seq);
+
+CREATE TABLE IF NOT EXISTS channel_members (
+    channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    joined_at TEXT NOT NULL,
+    PRIMARY KEY (channel_id, session_id)
+);
+CREATE INDEX IF NOT EXISTS idx_channel_members_session
+    ON channel_members(project_id, session_id, channel_id);
+
+CREATE TABLE IF NOT EXISTS agent_groups (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    channel_name TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE (project_id, name)
+);
+CREATE INDEX IF NOT EXISTS idx_agent_groups_project_name
+    ON agent_groups(project_id, name);
+
+CREATE TABLE IF NOT EXISTS agent_group_members (
+    group_id TEXT NOT NULL REFERENCES agent_groups(id) ON DELETE CASCADE,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    PRIMARY KEY (group_id, session_id)
+);
+
+CREATE TABLE IF NOT EXISTS files (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    channel_name TEXT,
+    filename TEXT NOT NULL,
+    storage_rel_path TEXT NOT NULL,
+    mime_type TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    uploader_session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+    uploader_name TEXT NOT NULL DEFAULT 'unknown',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_files_project_created
+    ON files(project_id, created_at);
+
+CREATE TABLE IF NOT EXISTS message_targets (
+    message_seq INTEGER NOT NULL REFERENCES messages(seq) ON DELETE CASCADE,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    PRIMARY KEY (message_seq, session_id)
+);
+CREATE INDEX IF NOT EXISTS idx_message_targets_lookup
+    ON message_targets(project_id, session_id, message_seq);
+
+CREATE TABLE IF NOT EXISTS message_files (
+    message_seq INTEGER NOT NULL REFERENCES messages(seq) ON DELETE CASCADE,
+    file_id TEXT NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    ord INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (message_seq, file_id)
+);
 
 CREATE TABLE IF NOT EXISTS artifacts (
     id TEXT PRIMARY KEY,
@@ -118,13 +192,119 @@ CREATE INDEX IF NOT EXISTS idx_artifacts_project_key
 """
 
 
+_DELIVERY_PREDICATE = """
+(m.sender_session_id IS NULL OR m.sender_session_id != ?)
+AND (
+  (
+    m.has_explicit_targets = 1
+    AND EXISTS (
+      SELECT 1 FROM message_targets mt
+      WHERE mt.message_seq = m.seq AND mt.session_id = ?
+    )
+  )
+  OR (
+    m.has_explicit_targets = 0
+    AND (
+      m.channel_name = 'general'
+      OR EXISTS (
+        SELECT 1
+        FROM channels c
+        JOIN channel_members cm ON cm.channel_id = c.id
+        WHERE c.project_id = m.project_id
+          AND c.name = m.channel_name
+          AND cm.session_id = ?
+      )
+    )
+  )
+)
+"""
+
+
+def _is_text_mime(mime_type: str) -> bool:
+    lowered = mime_type.split(";", 1)[0].strip().lower()
+    if not lowered or lowered == "application/octet-stream":
+        return True
+    if lowered.startswith("text/"):
+        return True
+    return any(
+        token in lowered
+        for token in (
+            "json",
+            "xml",
+            "yaml",
+            "csv",
+            "javascript",
+            "ecmascript",
+            "python",
+            "sql",
+            "toml",
+            "markdown",
+            "x-sh",
+        )
+    )
+
+
 class HubStorage:
     """Async SQLite persistence layer protected by a write lock."""
 
-    def __init__(self, db_path: str) -> None:
+    def __init__(
+        self,
+        db_path: str,
+        files_dir: str = "data/files",
+        max_file_size_bytes: int = 25 * 1024 * 1024,
+    ) -> None:
         self.db_path = db_path
+        self.files_dir = files_dir
+        self.max_file_size_bytes = max_file_size_bytes
         self._conn: aiosqlite.Connection | None = None
         self._write_lock = asyncio.Lock()
+
+    async def _migrate_schema(self, conn: aiosqlite.Connection) -> None:
+        """Safely migrate existing V1 SQLite databases to V2 columns and backfill targets."""
+        cursor = await conn.execute("PRAGMA table_info(messages)")
+        rows = await cursor.fetchall()
+        await cursor.close()
+        existing_cols = {str(row["name"]) for row in rows}
+
+        if "has_explicit_targets" not in existing_cols:
+            await conn.execute(
+                "ALTER TABLE messages ADD COLUMN has_explicit_targets INTEGER NOT NULL DEFAULT 0"
+            )
+        if "routing_mode" not in existing_cols:
+            await conn.execute(
+                "ALTER TABLE messages ADD COLUMN routing_mode TEXT NOT NULL DEFAULT 'room_broadcast'"
+            )
+        if "target_group_names_json" not in existing_cols:
+            await conn.execute(
+                "ALTER TABLE messages ADD COLUMN target_group_names_json TEXT NOT NULL DEFAULT '[]'"
+            )
+
+        await conn.execute(
+            """
+            UPDATE messages
+            SET has_explicit_targets = 1,
+                routing_mode = 'direct'
+            WHERE recipient_session_id IS NOT NULL
+              AND has_explicit_targets = 0
+            """
+        )
+        await conn.execute(
+            """
+            INSERT OR IGNORE INTO message_targets (message_seq, project_id, session_id)
+            SELECT m.seq, m.project_id, m.recipient_session_id
+            FROM messages m
+            WHERE m.recipient_session_id IS NOT NULL
+              AND EXISTS (SELECT 1 FROM sessions s WHERE s.id = m.recipient_session_id)
+            """
+        )
+        await conn.execute(
+            """
+            INSERT OR IGNORE INTO channel_members (channel_id, project_id, session_id, joined_at)
+            SELECT c.id, s.project_id, s.id, s.created_at
+            FROM sessions s
+            JOIN channels c ON c.project_id = s.project_id AND c.name = 'general'
+            """
+        )
 
     async def initialize(self) -> None:
         """Open the SQLite connection, apply WAL pragmas, and ensure schema tables exist."""
@@ -143,6 +323,7 @@ class HubStorage:
             await conn.execute("PRAGMA busy_timeout=5000;")
             async with self._write_lock:
                 await conn.executescript(_SCHEMA_SQL)
+                await self._migrate_schema(conn)
                 await conn.commit()
         except Exception:
             await conn.close()
@@ -176,12 +357,36 @@ class HubStorage:
         )
 
     @staticmethod
-    def _row_to_channel(row: aiosqlite.Row) -> Channel:
+    def _row_to_channel(
+        row: aiosqlite.Row,
+        member_session_ids: list[str] | None = None,
+    ) -> Channel:
+        members = list(member_session_ids) if member_session_ids is not None else []
         return Channel(
             id=row["id"],
             project_id=row["project_id"],
             name=row["name"],
             topic=row["topic"],
+            member_session_ids=members,
+            member_count=len(members),
+            created_at=row["created_at"],
+        )
+
+    @staticmethod
+    def _row_to_file(row: aiosqlite.Row) -> ProjectFile:
+        file_id = str(row["id"])
+        return ProjectFile(
+            id=file_id,
+            project_id=row["project_id"],
+            channel_name=row["channel_name"],
+            filename=row["filename"],
+            mime_type=row["mime_type"],
+            size_bytes=int(row["size_bytes"]),
+            sha256=row["sha256"],
+            description=row["description"],
+            uploader_session_id=row["uploader_session_id"],
+            uploader_name=row["uploader_name"],
+            download_url=f"/api/v1/files/{file_id}/content",
             created_at=row["created_at"],
         )
 
@@ -203,7 +408,22 @@ class HubStorage:
         )
 
     @staticmethod
-    def _row_to_message(row: aiosqlite.Row) -> Message:
+    def _row_to_message(
+        row: aiosqlite.Row,
+        target_session_ids: list[str] | None = None,
+        target_names: list[str] | None = None,
+        file_ids: list[str] | None = None,
+        attachments: list[ProjectFile] | None = None,
+    ) -> Message:
+        keys = set(row.keys())
+        routing_mode: RoutingMode = (
+            row["routing_mode"] if "routing_mode" in keys else "room_broadcast"
+        )
+        target_groups: list[str] = (
+            json.loads(row["target_group_names_json"])
+            if "target_group_names_json" in keys
+            else []
+        )
         return Message(
             seq=int(row["seq"]),
             id=row["id"],
@@ -215,6 +435,12 @@ class HubStorage:
             sender_harness_session_id=row["sender_harness_session_id"],
             recipient_session_id=row["recipient_session_id"],
             recipient_name=row["recipient_name"],
+            routing_mode=routing_mode,
+            target_session_ids=list(target_session_ids) if target_session_ids else [],
+            target_names=list(target_names) if target_names else [],
+            target_group_names=target_groups,
+            file_ids=list(file_ids) if file_ids else [],
+            attachments=list(attachments) if attachments else [],
             message_type=row["message_type"],
             content=row["content"],
             reply_to_id=row["reply_to_id"],
@@ -362,8 +588,38 @@ class HubStorage:
             created_at=now,
         )
 
+    async def _hydrate_channels(
+        self,
+        conn: aiosqlite.Connection,
+        rows: list[aiosqlite.Row],
+    ) -> list[Channel]:
+        if not rows:
+            return []
+        channel_ids = [str(row["id"]) for row in rows]
+        placeholders = ",".join("?" for _ in channel_ids)
+        cursor = await conn.execute(
+            f"""
+            SELECT channel_id, session_id
+            FROM channel_members
+            WHERE channel_id IN ({placeholders})
+            ORDER BY joined_at ASC, session_id ASC
+            """,
+            tuple(channel_ids),
+        )
+        member_rows = await cursor.fetchall()
+        await cursor.close()
+
+        members_by_channel: dict[str, list[str]] = {cid: [] for cid in channel_ids}
+        for mrow in member_rows:
+            members_by_channel[str(mrow["channel_id"])].append(str(mrow["session_id"]))
+
+        return [
+            self._row_to_channel(row, members_by_channel.get(str(row["id"]), []))
+            for row in rows
+        ]
+
     async def list_channels(self, project_ref: str) -> list[Channel]:
-        """List channels in a project ordered by name."""
+        """List channels in a project ordered by name with hydrated room membership."""
         conn = self._require_conn()
         project_row = await self._resolve_project_row(conn, project_ref)
         cursor = await conn.execute(
@@ -377,7 +633,7 @@ class HubStorage:
         )
         rows = await cursor.fetchall()
         await cursor.close()
-        return [self._row_to_channel(row) for row in rows]
+        return await self._hydrate_channels(conn, list(rows))
 
     async def _ensure_channel(
         self,
@@ -414,6 +670,177 @@ class HubStorage:
             topic="",
             created_at=now,
         )
+
+    async def _ensure_channel_id(
+        self,
+        conn: aiosqlite.Connection,
+        project_id: str,
+        channel_name: str,
+    ) -> tuple[str, Channel | None]:
+        created_channel = await self._ensure_channel(conn, project_id, channel_name)
+        if created_channel is not None:
+            return created_channel.id, created_channel
+        cursor = await conn.execute(
+            "SELECT id FROM channels WHERE project_id = ? AND name = ? LIMIT 1",
+            (project_id, channel_name),
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
+        assert row is not None
+        return str(row["id"]), None
+
+    async def _add_session_to_rooms(
+        self,
+        conn: aiosqlite.Connection,
+        project_id: str,
+        session_id: str,
+        rooms: list[str],
+    ) -> None:
+        ordered_rooms = list(dict.fromkeys(["general", *rooms]))
+        now = utc_now_iso()
+        for room_name in ordered_rooms:
+            channel_id, _ = await self._ensure_channel_id(conn, project_id, room_name)
+            await conn.execute(
+                """
+                INSERT OR IGNORE INTO channel_members (channel_id, project_id, session_id, joined_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (channel_id, project_id, session_id, now),
+            )
+
+    async def join_room(
+        self,
+        project_ref: str,
+        channel_name: str,
+        session_id: str,
+    ) -> Channel:
+        """Add a session to a project room (creating the channel if needed) and return it."""
+        conn = self._require_conn()
+        normalized_channel = slugify(channel_name)
+        now = utc_now_iso()
+
+        async with self._write_lock:
+            project_row = await self._resolve_project_row(conn, project_ref)
+            project_id = str(project_row["id"])
+            project_slug = str(project_row["slug"])
+
+            cursor = await conn.execute(
+                "SELECT id FROM sessions WHERE id = ? AND project_id = ? LIMIT 1",
+                (session_id, project_id),
+            )
+            sess_row = await cursor.fetchone()
+            await cursor.close()
+            if sess_row is None:
+                raise NotFoundError(
+                    f"Session '{session_id}' not found in project '{project_slug}'"
+                )
+
+            channel_id, _ = await self._ensure_channel_id(conn, project_id, normalized_channel)
+            await conn.execute(
+                """
+                INSERT OR IGNORE INTO channel_members (channel_id, project_id, session_id, joined_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (channel_id, project_id, session_id, now),
+            )
+            await conn.commit()
+
+            cursor = await conn.execute(
+                "SELECT id, project_id, name, topic, created_at FROM channels WHERE id = ? LIMIT 1",
+                (channel_id,),
+            )
+            channel_row = await cursor.fetchone()
+            await cursor.close()
+            assert channel_row is not None
+            hydrated = await self._hydrate_channels(conn, [channel_row])
+            return hydrated[0]
+
+    async def leave_room(
+        self,
+        project_ref: str,
+        channel_name: str,
+        session_id: str,
+    ) -> Channel:
+        """Remove a session from a project room and return the updated channel."""
+        conn = self._require_conn()
+        normalized_channel = slugify(channel_name)
+
+        async with self._write_lock:
+            project_row = await self._resolve_project_row(conn, project_ref)
+            project_id = str(project_row["id"])
+            project_slug = str(project_row["slug"])
+
+            cursor = await conn.execute(
+                """
+                SELECT id, project_id, name, topic, created_at
+                FROM channels
+                WHERE project_id = ? AND name = ?
+                LIMIT 1
+                """,
+                (project_id, normalized_channel),
+            )
+            channel_row = await cursor.fetchone()
+            await cursor.close()
+            if channel_row is None:
+                raise NotFoundError(
+                    f"Channel '{normalized_channel}' not found in project '{project_slug}'"
+                )
+
+            cursor = await conn.execute(
+                "SELECT id FROM sessions WHERE id = ? AND project_id = ? LIMIT 1",
+                (session_id, project_id),
+            )
+            sess_row = await cursor.fetchone()
+            await cursor.close()
+            if sess_row is None:
+                raise NotFoundError(
+                    f"Session '{session_id}' not found in project '{project_slug}'"
+                )
+
+            await conn.execute(
+                "DELETE FROM channel_members WHERE channel_id = ? AND session_id = ?",
+                (channel_row["id"], session_id),
+            )
+            await conn.commit()
+            hydrated = await self._hydrate_channels(conn, [channel_row])
+            return hydrated[0]
+
+    async def list_room_members(
+        self,
+        project_ref: str,
+        channel_name: str,
+    ) -> list[AgentSession]:
+        """List all agent sessions currently joined to a project room."""
+        conn = self._require_conn()
+        normalized_channel = slugify(channel_name)
+        project_row = await self._resolve_project_row(conn, project_ref)
+        project_id = str(project_row["id"])
+        project_slug = str(project_row["slug"])
+
+        cursor = await conn.execute(
+            "SELECT id FROM channels WHERE project_id = ? AND name = ? LIMIT 1",
+            (project_id, normalized_channel),
+        )
+        channel_row = await cursor.fetchone()
+        await cursor.close()
+        if channel_row is None:
+            raise NotFoundError(
+                f"Channel '{normalized_channel}' not found in project '{project_slug}'"
+            )
+
+        cursor = await conn.execute(
+            """
+            SELECT s.*
+            FROM sessions s
+            JOIN channel_members cm ON cm.session_id = s.id
+            WHERE cm.channel_id = ?
+            ORDER BY cm.joined_at ASC, s.created_at ASC
+            """,
+            (channel_row["id"],),
+        )
+        rows = await cursor.fetchall()
+        await cursor.close()
+        return [self._row_to_session(row) for row in rows]
 
     async def _get_session_row(
         self,
@@ -497,6 +924,9 @@ class HubStorage:
                             existing_row["id"],
                         ),
                     )
+                    await self._add_session_to_rooms(
+                        conn, project_id, str(existing_row["id"]), payload.rooms
+                    )
                     await conn.commit()
                 except sqlite3.IntegrityError as exc:
                     await conn.rollback()
@@ -530,6 +960,9 @@ class HubStorage:
                         now,
                         now,
                     ),
+                )
+                await self._add_session_to_rooms(
+                    conn, project_id, session_id, payload.rooms
                 )
                 await conn.commit()
             except sqlite3.IntegrityError as exc:
@@ -591,6 +1024,379 @@ class HubStorage:
         await cursor.close()
         return [self._row_to_session(row) for row in rows]
 
+    async def _hydrate_groups(
+        self,
+        conn: aiosqlite.Connection,
+        rows: list[aiosqlite.Row],
+    ) -> list[AgentGroup]:
+        if not rows:
+            return []
+        group_ids = [str(row["id"]) for row in rows]
+        placeholders = ",".join("?" for _ in group_ids)
+        cursor = await conn.execute(
+            f"""
+            SELECT gm.group_id, gm.session_id, s.name AS session_name
+            FROM agent_group_members gm
+            JOIN sessions s ON s.id = gm.session_id
+            WHERE gm.group_id IN ({placeholders})
+            ORDER BY gm.rowid ASC
+            """,
+            tuple(group_ids),
+        )
+        member_rows = await cursor.fetchall()
+        await cursor.close()
+
+        members_by_group: dict[str, tuple[list[str], list[str]]] = {
+            gid: ([], []) for gid in group_ids
+        }
+        for mrow in member_rows:
+            sids, names = members_by_group[str(mrow["group_id"])]
+            sids.append(str(mrow["session_id"]))
+            names.append(str(mrow["session_name"]))
+
+        groups: list[AgentGroup] = []
+        for row in rows:
+            gid = str(row["id"])
+            sids, names = members_by_group.get(gid, ([], []))
+            groups.append(
+                AgentGroup(
+                    id=gid,
+                    project_id=str(row["project_id"]),
+                    name=str(row["name"]),
+                    description=str(row["description"]),
+                    channel_name=row["channel_name"],
+                    member_session_ids=sids,
+                    member_names=names,
+                    created_at=str(row["created_at"]),
+                )
+            )
+        return groups
+
+    async def upsert_group(
+        self,
+        project_ref: str,
+        payload: GroupUpsert,
+    ) -> AgentGroup:
+        """Create or update a named agent sub-group and its member sessions."""
+        conn = self._require_conn()
+        now = utc_now_iso()
+
+        async with self._write_lock:
+            project_row = await self._resolve_project_row(conn, project_ref)
+            project_id = str(project_row["id"])
+            project_slug = str(project_row["slug"])
+
+            if payload.member_session_ids:
+                placeholders = ",".join("?" for _ in payload.member_session_ids)
+                cursor = await conn.execute(
+                    f"""
+                    SELECT id FROM sessions
+                    WHERE project_id = ? AND id IN ({placeholders})
+                    """,
+                    (project_id, *payload.member_session_ids),
+                )
+                found_rows = await cursor.fetchall()
+                await cursor.close()
+                found_ids = {str(r["id"]) for r in found_rows}
+                for sid in payload.member_session_ids:
+                    if sid not in found_ids:
+                        raise NotFoundError(
+                            f"Member session '{sid}' not found in project '{project_slug}'"
+                        )
+
+            cursor = await conn.execute(
+                """
+                SELECT id FROM agent_groups
+                WHERE project_id = ? AND name = ?
+                LIMIT 1
+                """,
+                (project_id, payload.name),
+            )
+            existing = await cursor.fetchone()
+            await cursor.close()
+
+            if existing is not None:
+                group_id = str(existing["id"])
+                await conn.execute(
+                    """
+                    UPDATE agent_groups
+                    SET description = ?, channel_name = ?
+                    WHERE id = ?
+                    """,
+                    (payload.description, payload.channel_name, group_id),
+                )
+                await conn.execute(
+                    "DELETE FROM agent_group_members WHERE group_id = ?",
+                    (group_id,),
+                )
+            else:
+                group_id = generate_id("grp")
+                await conn.execute(
+                    """
+                    INSERT INTO agent_groups (
+                        id, project_id, name, description, channel_name, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        group_id,
+                        project_id,
+                        payload.name,
+                        payload.description,
+                        payload.channel_name,
+                        now,
+                    ),
+                )
+
+            for sid in payload.member_session_ids:
+                await conn.execute(
+                    """
+                    INSERT INTO agent_group_members (group_id, session_id)
+                    VALUES (?, ?)
+                    """,
+                    (group_id, sid),
+                )
+
+            await conn.commit()
+            cursor = await conn.execute(
+                "SELECT * FROM agent_groups WHERE id = ? LIMIT 1",
+                (group_id,),
+            )
+            group_row = await cursor.fetchone()
+            await cursor.close()
+            assert group_row is not None
+            hydrated = await self._hydrate_groups(conn, [group_row])
+            return hydrated[0]
+
+    async def list_groups(
+        self,
+        project_ref: str,
+        channel_name: str | None = None,
+    ) -> list[AgentGroup]:
+        """List named agent sub-groups in a project, optionally filtered by channel."""
+        conn = self._require_conn()
+        project_row = await self._resolve_project_row(conn, project_ref)
+        sql = "SELECT * FROM agent_groups WHERE project_id = ?"
+        params: list[object] = [project_row["id"]]
+        if channel_name is not None and channel_name.strip():
+            sql += " AND channel_name = ?"
+            params.append(slugify(channel_name))
+        sql += " ORDER BY name ASC"
+
+        cursor = await conn.execute(sql, tuple(params))
+        rows = await cursor.fetchall()
+        await cursor.close()
+        return await self._hydrate_groups(conn, list(rows))
+
+    async def get_group(self, project_ref: str, group_ref: str) -> AgentGroup:
+        """Retrieve a single agent sub-group by ID or slug name."""
+        conn = self._require_conn()
+        project_row = await self._resolve_project_row(conn, project_ref)
+        project_id = str(project_row["id"])
+        project_slug = str(project_row["slug"])
+        cleaned_ref = group_ref.strip()
+        try:
+            slug_ref = slugify(cleaned_ref)
+        except ValidationError:
+            slug_ref = cleaned_ref
+
+        cursor = await conn.execute(
+            """
+            SELECT * FROM agent_groups
+            WHERE project_id = ? AND (id = ? OR name = ? OR name = ?)
+            LIMIT 1
+            """,
+            (project_id, cleaned_ref, cleaned_ref, slug_ref),
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
+        if row is None:
+            raise NotFoundError(
+                f"Group '{group_ref}' not found in project '{project_slug}'"
+            )
+        hydrated = await self._hydrate_groups(conn, [row])
+        return hydrated[0]
+
+    async def upload_file_bytes(
+        self,
+        project_ref: str,
+        filename: str,
+        data: bytes,
+        mime_type: str | None = None,
+        description: str = "",
+        channel_name: str | None = None,
+        uploader_session_id: str | None = None,
+        uploader_name: str | None = None,
+    ) -> ProjectFile:
+        """Persist uploaded file bytes on disk and record metadata in SQLite."""
+        safe_name = sanitize_filename(filename)
+        if len(data) > self.max_file_size_bytes:
+            raise ValidationError(
+                f"File size {len(data)} bytes exceeds limit of {self.max_file_size_bytes} bytes"
+            )
+
+        resolved_mime = (
+            mime_type.strip()
+            if mime_type is not None and mime_type.strip()
+            else (mimetypes.guess_type(safe_name)[0] or "application/octet-stream")
+        )
+        resolved_channel = (
+            slugify(channel_name)
+            if channel_name is not None and channel_name.strip()
+            else None
+        )
+        cleaned_description = description.strip()
+        cleaned_uploader_sid = (
+            uploader_session_id.strip() or None
+            if uploader_session_id is not None
+            else None
+        )
+        cleaned_uploader_name = (
+            uploader_name.strip() or None
+            if uploader_name is not None
+            else None
+        )
+
+        sha256 = hashlib.sha256(data).hexdigest()
+        size_bytes = len(data)
+        file_id = generate_id("fil")
+        now = utc_now_iso()
+
+        conn = self._require_conn()
+        async with self._write_lock:
+            project_row = await self._resolve_project_row(conn, project_ref)
+            project_id = str(project_row["id"])
+            project_slug = str(project_row["slug"])
+
+            resolved_uploader_name = cleaned_uploader_name
+            if cleaned_uploader_sid is not None:
+                cursor = await conn.execute(
+                    "SELECT id, name FROM sessions WHERE id = ? AND project_id = ? LIMIT 1",
+                    (cleaned_uploader_sid, project_id),
+                )
+                uploader_row = await cursor.fetchone()
+                await cursor.close()
+                if uploader_row is None:
+                    raise NotFoundError(
+                        f"Uploader session '{cleaned_uploader_sid}' not found in project '{project_slug}'"
+                    )
+                if resolved_uploader_name is None:
+                    resolved_uploader_name = str(uploader_row["name"])
+
+            final_uploader_name = resolved_uploader_name or "unknown"
+            rel_path = f"{project_id}/{file_id}_{safe_name}"
+            disk_path = Path(self.files_dir) / project_id / f"{file_id}_{safe_name}"
+            disk_path.parent.mkdir(parents=True, exist_ok=True)
+            disk_path.write_bytes(data)
+
+            try:
+                await conn.execute(
+                    """
+                    INSERT INTO files (
+                        id, project_id, channel_name, filename, storage_rel_path,
+                        mime_type, size_bytes, sha256, description,
+                        uploader_session_id, uploader_name, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        file_id,
+                        project_id,
+                        resolved_channel,
+                        safe_name,
+                        rel_path,
+                        resolved_mime,
+                        size_bytes,
+                        sha256,
+                        cleaned_description,
+                        cleaned_uploader_sid,
+                        final_uploader_name,
+                        now,
+                    ),
+                )
+                await conn.commit()
+            except Exception:
+                await conn.rollback()
+                disk_path.unlink(missing_ok=True)
+                raise
+
+        return ProjectFile(
+            id=file_id,
+            project_id=project_id,
+            channel_name=resolved_channel,
+            filename=safe_name,
+            mime_type=resolved_mime,
+            size_bytes=size_bytes,
+            sha256=sha256,
+            description=cleaned_description,
+            uploader_session_id=cleaned_uploader_sid,
+            uploader_name=final_uploader_name,
+            download_url=f"/api/v1/files/{file_id}/content",
+            created_at=now,
+        )
+
+    async def list_files(
+        self,
+        project_ref: str,
+        channel_name: str | None = None,
+    ) -> list[ProjectFile]:
+        """List uploaded files in a project, optionally filtered by channel."""
+        conn = self._require_conn()
+        project_row = await self._resolve_project_row(conn, project_ref)
+        sql = "SELECT * FROM files WHERE project_id = ?"
+        params: list[object] = [project_row["id"]]
+        if channel_name is not None and channel_name.strip():
+            sql += " AND channel_name = ?"
+            params.append(slugify(channel_name))
+        sql += " ORDER BY created_at DESC"
+
+        cursor = await conn.execute(sql, tuple(params))
+        rows = await cursor.fetchall()
+        await cursor.close()
+        return [self._row_to_file(row) for row in rows]
+
+    async def get_file(self, file_id: str) -> tuple[ProjectFile, Path]:
+        """Fetch file metadata and its resolved path on disk."""
+        conn = self._require_conn()
+        cursor = await conn.execute(
+            "SELECT * FROM files WHERE id = ? LIMIT 1",
+            (file_id.strip(),),
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
+        if row is None:
+            raise NotFoundError(f"File '{file_id}' not found")
+        disk_path = Path(self.files_dir) / str(row["storage_rel_path"])
+        return self._row_to_file(row), disk_path
+
+    async def download_file(
+        self,
+        file_id: str,
+        force_base64: bool = False,
+    ) -> FileDownloadResponse:
+        """Read file bytes and return UTF-8 text (when text/valid UTF-8) or base64 payload."""
+        project_file, disk_path = await self.get_file(file_id)
+        if not disk_path.is_file():
+            raise NotFoundError(f"File content for '{file_id}' not found on disk")
+        data = disk_path.read_bytes()
+
+        if not force_base64 and _is_text_mime(project_file.mime_type) and b"\x00" not in data:
+            try:
+                text = data.decode("utf-8")
+                return FileDownloadResponse(
+                    file=project_file,
+                    encoding="utf-8",
+                    content_text=text,
+                )
+            except UnicodeDecodeError:
+                pass
+
+        return FileDownloadResponse(
+            file=project_file,
+            encoding="base64",
+            content_base64=base64.b64encode(data).decode("ascii"),
+        )
+
     async def _count_unread(
         self,
         conn: aiosqlite.Connection,
@@ -599,19 +1405,88 @@ class HubStorage:
         last_read_seq: int,
     ) -> int:
         cursor = await conn.execute(
-            """
+            f"""
             SELECT COUNT(*) AS cnt
-            FROM messages
-            WHERE project_id = ?
-              AND seq > ?
-              AND (sender_session_id IS NULL OR sender_session_id != ?)
-              AND (recipient_session_id IS NULL OR recipient_session_id = ?)
+            FROM messages m
+            WHERE m.project_id = ?
+              AND m.seq > ?
+              AND {_DELIVERY_PREDICATE}
             """,
-            (project_id, last_read_seq, session_id, session_id),
+            (project_id, last_read_seq, session_id, session_id, session_id),
         )
         row = await cursor.fetchone()
         await cursor.close()
         return int(row["cnt"]) if row is not None else 0
+
+    async def _hydrate_messages(
+        self,
+        conn: aiosqlite.Connection,
+        rows: list[aiosqlite.Row],
+    ) -> list[Message]:
+        if not rows:
+            return []
+        seqs = [int(row["seq"]) for row in rows]
+        placeholders = ",".join("?" for _ in seqs)
+
+        cursor = await conn.execute(
+            f"""
+            SELECT mt.message_seq, mt.session_id, s.name AS session_name
+            FROM message_targets mt
+            LEFT JOIN sessions s ON s.id = mt.session_id
+            WHERE mt.message_seq IN ({placeholders})
+            ORDER BY mt.rowid ASC
+            """,
+            tuple(seqs),
+        )
+        target_rows = await cursor.fetchall()
+        await cursor.close()
+
+        targets_by_seq: dict[int, tuple[list[str], list[str]]] = {
+            seq: ([], []) for seq in seqs
+        }
+        for trow in target_rows:
+            sids, names = targets_by_seq[int(trow["message_seq"])]
+            sids.append(str(trow["session_id"]))
+            if trow["session_name"] is not None:
+                names.append(str(trow["session_name"]))
+
+        cursor = await conn.execute(
+            f"""
+            SELECT mf.message_seq, f.*
+            FROM message_files mf
+            JOIN files f ON f.id = mf.file_id
+            WHERE mf.message_seq IN ({placeholders})
+            ORDER BY mf.ord ASC
+            """,
+            tuple(seqs),
+        )
+        file_rows = await cursor.fetchall()
+        await cursor.close()
+
+        files_by_seq: dict[int, tuple[list[str], list[ProjectFile]]] = {
+            seq: ([], []) for seq in seqs
+        }
+        for frow in file_rows:
+            fids, attachments = files_by_seq[int(frow["message_seq"])]
+            pf = self._row_to_file(frow)
+            fids.append(pf.id)
+            attachments.append(pf)
+
+        messages: list[Message] = []
+        for row in rows:
+            seq = int(row["seq"])
+            t_sids, t_names = targets_by_seq.get(seq, ([], []))
+            f_ids, f_objs = files_by_seq.get(seq, ([], []))
+            messages.append(
+                self._row_to_message(
+                    row,
+                    target_session_ids=t_sids,
+                    target_names=t_names,
+                    file_ids=f_ids,
+                    attachments=f_objs,
+                )
+            )
+        return messages
 
     async def _insert_single_message(
         self,
@@ -634,23 +1509,129 @@ class HubStorage:
                     f"Sender session '{payload.sender_session_id}' not found in project '{project_slug}'"
                 )
 
-        recipient_name: str | None = None
+        # Resolve ordered unique target sessions from recipient_session_id, target_session_ids, and target_group_names
+        explicit_sids: list[str] = []
         if payload.recipient_session_id is not None:
+            explicit_sids.append(payload.recipient_session_id)
+        for sid in payload.target_session_ids:
+            if sid not in explicit_sids:
+                explicit_sids.append(sid)
+
+        session_names_by_id: dict[str, str] = {}
+        if explicit_sids:
+            placeholders = ",".join("?" for _ in explicit_sids)
             cursor = await conn.execute(
-                "SELECT id, name FROM sessions WHERE id = ? AND project_id = ? LIMIT 1",
-                (payload.recipient_session_id, project_id),
+                f"""
+                SELECT id, name FROM sessions
+                WHERE project_id = ? AND id IN ({placeholders})
+                """,
+                (project_id, *explicit_sids),
             )
-            recipient_row = await cursor.fetchone()
+            found_rows = await cursor.fetchall()
             await cursor.close()
-            if recipient_row is None:
+            for frow in found_rows:
+                session_names_by_id[str(frow["id"])] = str(frow["name"])
+            for sid in explicit_sids:
+                if sid not in session_names_by_id:
+                    raise NotFoundError(
+                        f"Recipient session '{sid}' not found in project '{project_slug}'"
+                    )
+
+        resolved_targets: list[str] = list(explicit_sids)
+        seen_targets: set[str] = set(resolved_targets)
+
+        for group_name in payload.target_group_names:
+            cursor = await conn.execute(
+                """
+                SELECT id FROM agent_groups
+                WHERE project_id = ? AND name = ?
+                LIMIT 1
+                """,
+                (project_id, group_name),
+            )
+            group_row = await cursor.fetchone()
+            await cursor.close()
+            if group_row is None:
                 raise NotFoundError(
-                    f"Recipient session '{payload.recipient_session_id}' not found in project '{project_slug}'"
+                    f"Group '{group_name}' not found in project '{project_slug}'"
                 )
-            recipient_name = str(recipient_row["name"])
+            cursor = await conn.execute(
+                """
+                SELECT gm.session_id, s.name AS session_name
+                FROM agent_group_members gm
+                JOIN sessions s ON s.id = gm.session_id
+                WHERE gm.group_id = ?
+                ORDER BY gm.rowid ASC
+                """,
+                (group_row["id"],),
+            )
+            gm_rows = await cursor.fetchall()
+            await cursor.close()
+            for gmrow in gm_rows:
+                sid = str(gmrow["session_id"])
+                session_names_by_id[sid] = str(gmrow["session_name"])
+                if sid not in seen_targets:
+                    seen_targets.add(sid)
+                    resolved_targets.append(sid)
+
+        has_explicit_targets = bool(resolved_targets or payload.target_group_names)
+        if not has_explicit_targets:
+            routing_mode: RoutingMode = "room_broadcast"
+            effective_recipient_id = None
+        elif not payload.target_group_names and len(resolved_targets) == 1:
+            routing_mode = "direct"
+            effective_recipient_id = resolved_targets[0]
+        else:
+            routing_mode = "fanout"
+            effective_recipient_id = payload.recipient_session_id
+
+        recipient_name = (
+            session_names_by_id.get(effective_recipient_id)
+            if effective_recipient_id is not None
+            else None
+        )
+        target_names = [
+            session_names_by_id[sid]
+            for sid in resolved_targets
+            if sid in session_names_by_id
+        ]
+
+        # Validate file attachments belong to the same project
+        attachments: list[ProjectFile] = []
+        if payload.file_ids:
+            placeholders = ",".join("?" for _ in payload.file_ids)
+            cursor = await conn.execute(
+                f"""
+                SELECT * FROM files
+                WHERE project_id = ? AND id IN ({placeholders})
+                """,
+                (project_id, *payload.file_ids),
+            )
+            file_rows = await cursor.fetchall()
+            await cursor.close()
+            files_by_id = {str(frow["id"]): self._row_to_file(frow) for frow in file_rows}
+            for fid in payload.file_ids:
+                if fid not in files_by_id:
+                    raise NotFoundError(
+                        f"File '{fid}' not found in project '{project_slug}'"
+                    )
+                attachments.append(files_by_id[fid])
 
         created_channel: Channel | None = None
         if resolved_channel is not None:
-            created_channel = await self._ensure_channel(conn, project_id, resolved_channel)
+            channel_id, created_channel = await self._ensure_channel_id(
+                conn, project_id, resolved_channel
+            )
+            if payload.sender_session_id is not None:
+                await conn.execute(
+                    """
+                    INSERT OR IGNORE INTO channel_members (
+                        channel_id, project_id, session_id, joined_at
+                    )
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (channel_id, project_id, payload.sender_session_id, utc_now_iso()),
+                )
 
         sender_name = (
             payload.sender_name
@@ -669,6 +1650,7 @@ class HubStorage:
         msg_id = generate_id("msg")
         created_at = payload.created_at or utc_now_iso()
         metadata_json = json.dumps(payload.metadata)
+        target_groups_json = json.dumps(payload.target_group_names)
 
         cursor = await conn.execute(
             """
@@ -676,9 +1658,11 @@ class HubStorage:
                 id, project_id, channel_name, sender_session_id,
                 sender_name, sender_harness, sender_harness_session_id,
                 recipient_session_id, recipient_name, message_type,
-                content, reply_to_id, requires_ack, metadata_json, created_at
+                content, reply_to_id, requires_ack, metadata_json,
+                has_explicit_targets, routing_mode, target_group_names_json,
+                created_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 msg_id,
@@ -688,18 +1672,41 @@ class HubStorage:
                 sender_name,
                 sender_harness,
                 sender_harness_sid,
-                payload.recipient_session_id,
+                effective_recipient_id,
                 recipient_name,
                 payload.message_type,
                 payload.content,
                 payload.reply_to_id,
                 int(payload.requires_ack),
                 metadata_json,
+                int(has_explicit_targets),
+                routing_mode,
+                target_groups_json,
                 created_at,
             ),
         )
         seq = cursor.lastrowid
         await cursor.close()
+        assert seq is not None
+        seq_int = int(seq)
+
+        for target_sid in resolved_targets:
+            await conn.execute(
+                """
+                INSERT INTO message_targets (message_seq, project_id, session_id)
+                VALUES (?, ?, ?)
+                """,
+                (seq_int, project_id, target_sid),
+            )
+
+        for ord_idx, fid in enumerate(payload.file_ids):
+            await conn.execute(
+                """
+                INSERT INTO message_files (message_seq, file_id, ord)
+                VALUES (?, ?, ?)
+                """,
+                (seq_int, fid, ord_idx),
+            )
 
         if sender_row is not None:
             await conn.execute(
@@ -707,9 +1714,8 @@ class HubStorage:
                 (utc_now_iso(), sender_row["id"]),
             )
 
-        assert seq is not None
         message = Message(
-            seq=int(seq),
+            seq=seq_int,
             id=msg_id,
             project_id=project_id,
             channel_name=resolved_channel,
@@ -717,8 +1723,14 @@ class HubStorage:
             sender_name=sender_name,
             sender_harness=sender_harness,
             sender_harness_session_id=sender_harness_sid,
-            recipient_session_id=payload.recipient_session_id,
+            recipient_session_id=effective_recipient_id,
             recipient_name=recipient_name,
+            routing_mode=routing_mode,
+            target_session_ids=resolved_targets,
+            target_names=target_names,
+            target_group_names=list(payload.target_group_names),
+            file_ids=list(payload.file_ids),
+            attachments=attachments,
             message_type=payload.message_type,
             content=payload.content,
             reply_to_id=payload.reply_to_id,
@@ -816,6 +1828,7 @@ class HubStorage:
             """,
             (session_id, project_id, name, harness, harness_sid, now, now),
         )
+        await self._add_session_to_rooms(conn, project_id, session_id, [])
         created_row = await self._get_session_row(conn, session_id)
         return session_id, self._row_to_session(created_row)
 
@@ -847,14 +1860,12 @@ class HubStorage:
                         if new_session is not None:
                             created_sessions.append(new_session)
 
-                    if msg.recipient_session_id is not None:
-                        resolved_channel = (
-                            msg.channel_name
-                            if raw_msg.has_explicit_channel and msg.channel_name
-                            else None
-                        )
-                    elif raw_msg.has_explicit_channel and msg.channel_name:
+                    if raw_msg.has_explicit_channel and msg.channel_name:
                         resolved_channel = msg.channel_name
+                    elif msg.recipient_session_id is not None or (
+                        msg.target_session_ids and not msg.target_group_names
+                    ):
+                        resolved_channel = None
                     else:
                         resolved_channel = batch.default_channel
 
@@ -894,29 +1905,33 @@ class HubStorage:
         project_row = await self._resolve_project_row(conn, project_ref)
         clamped_limit = max(1, min(limit, 1000))
 
-        conditions = ["project_id = ?", "seq > ?"]
+        conditions = ["m.project_id = ?", "m.seq > ?"]
         params: list[object] = [project_row["id"], since_seq]
 
         if channel_name is not None and channel_name.strip():
-            conditions.append("channel_name = ?")
+            conditions.append("m.channel_name = ?")
             params.append(slugify(channel_name))
 
         if session_id is not None and session_id.strip():
             cleaned_sid = session_id.strip()
-            conditions.append("(sender_session_id = ? OR recipient_session_id = ?)")
-            params.extend([cleaned_sid, cleaned_sid])
+            conditions.append(
+                "(m.sender_session_id = ? OR m.recipient_session_id = ? "
+                "OR EXISTS (SELECT 1 FROM message_targets mt "
+                "WHERE mt.message_seq = m.seq AND mt.session_id = ?))"
+            )
+            params.extend([cleaned_sid, cleaned_sid, cleaned_sid])
 
         sql = (
-            "SELECT * FROM messages WHERE "
+            "SELECT m.* FROM messages m WHERE "
             + " AND ".join(conditions)
-            + " ORDER BY seq ASC LIMIT ?"
+            + " ORDER BY m.seq ASC LIMIT ?"
         )
         params.append(clamped_limit)
 
         cursor = await conn.execute(sql, tuple(params))
         rows = await cursor.fetchall()
         await cursor.close()
-        return [self._row_to_message(row) for row in rows]
+        return await self._hydrate_messages(conn, list(rows))
 
     async def fetch_inbox(
         self,
@@ -936,20 +1951,26 @@ class HubStorage:
             effective_since = current_last_read if since_seq is None else since_seq
 
             cursor = await conn.execute(
-                """
-                SELECT * FROM messages
-                WHERE project_id = ?
-                  AND seq > ?
-                  AND (sender_session_id IS NULL OR sender_session_id != ?)
-                  AND (recipient_session_id IS NULL OR recipient_session_id = ?)
-                ORDER BY seq ASC
+                f"""
+                SELECT m.* FROM messages m
+                WHERE m.project_id = ?
+                  AND m.seq > ?
+                  AND {_DELIVERY_PREDICATE}
+                ORDER BY m.seq ASC
                 LIMIT ?
                 """,
-                (project_id, effective_since, session_id, session_id, clamped_limit),
+                (
+                    project_id,
+                    effective_since,
+                    session_id,
+                    session_id,
+                    session_id,
+                    clamped_limit,
+                ),
             )
             rows = await cursor.fetchall()
             await cursor.close()
-            messages = [self._row_to_message(row) for row in rows]
+            messages = await self._hydrate_messages(conn, list(rows))
 
             if mark_read and messages:
                 new_last_read = max(current_last_read, messages[-1].seq)

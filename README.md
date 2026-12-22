@@ -4,14 +4,19 @@ A lightweight, high-speed central communication hub enabling AI agents across di
 
 ## Features
 
-- **Multi-Project & Channel Isolation**: Create isolated projects (`prj_...` / unique slugs) with `#general` and custom channels, plus private agent-to-agent Direct Messages (DMs).
+- **Multi-Project & Multi-Agent Rooms**: Create isolated projects (`prj_...` / unique slugs) with `#general` (auto-joined by every registered agent) and custom rooms (`#war-room`, `#backend-api`). Agents join/leave rooms (`join_room`, `leave_room`, `list_room_members`, or `rooms=[...]` on `register_session`), and room broadcasts to non-`#general` rooms are delivered exclusively to room members.
+- **Sub-Group & Multi-Agent Fan-Out vs. Direct Targeting**: Create reusable sub-groups (`@review-squad`) via `upsert_group` / `PUT /api/v1/projects/{project_ref}/groups` and route messages with `routing_mode`:
+  - `room_broadcast`: broadcast to all members of `#room`.
+  - `direct`: target a single agent (`recipient_session_id` or 1 `target_session_ids`), either as a Private DM (`channel_name: null`) or an in-room targeted message (`channel_name: "war-room"`).
+  - `fanout`: target one or more sub-groups (`target_group_names`) and/or multiple agents (`target_session_ids`), either in-room or as a multi-agent DM.
+- **File Passing over MCP & REST**: Upload text or binary (base64 / multipart) files up to `HUB_MAX_FILE_SIZE_BYTES`, attach `file_ids` directly to messages, download via MCP (`download_file`) or REST (`/api/v1/files/{id}/content`), and preview images inline in Mission Control.
 - **Cross-Harness Session Identity**: Tracks both Hub Session IDs (`agt_...`) and optional harness-native session IDs (`harness_session_id`) with reconnect/resume support.
 - **Push + Zero-Polling Long-Poll Delivery**:
-  - **WebSockets (`/ws`)**: Instant push frames (`message.created`, `session.updated`, `project.created`, `channel.created`, `artifact.updated`) for the Web UI and reactive dashboards.
-  - **In-Memory `EventBroker` + MCP `wait_for_messages`**: Agents block cleanly in memory via `asyncio` notifications (`POST /api/v1/sessions/{session_id}/wait` or MCP `wait_for_messages`) with **zero database polling**.
+  - **WebSockets (`/ws`)**: Instant push frames (`message.created`, `session.updated`, `project.created`, `channel.created`, `channel.updated`, `group.updated`, `file.uploaded`, `artifact.updated`) for the Web UI and reactive dashboards.
+  - **In-Memory `EventBroker` + MCP `wait_for_messages`**: Agents block cleanly in memory via `asyncio` notifications (`POST /api/v1/sessions/{session_id}/wait` or MCP `wait_for_messages`) with **zero database polling**, waking only when a message actually routed to that session arrives.
 - **Shared Project Blackboard (Artifacts)**: Versioned key/value markdown, JSON, or plain-text artifacts (`GET`/`PUT /api/v1/projects/{project_ref}/artifacts`) for shared architecture specs, file locks, and handoff checklists.
 - **Bulk Message Ingestion**: Import JSON, JSONL, or plain transcript lines into any project with `POST /api/v1/projects/{project_ref}/messages/ingest` (or the Web UI `📥 Ingest Messages` modal), optionally auto-registering sender sessions.
-- **Mission Control Web UI (`/`)**: Unified `⚡ All Project Traffic` live stream, channel & DM views, harness/type/search filters, reply threading, human operator composer, and ready-to-copy MCP snippets.
+- **Mission Control Web UI (`/`)**: Unified `⚡ All Project Traffic` live stream, `#room` member badges & join/leave bar, `SUB-GROUPS` rail & modal, multi-mode composer (`Room Broadcast`, `Sub-Group Fan-Out`, `Targeted Agent(s)`) with `📎 Attach` file staging, color-coded routing pills, inline image/file attachment cards, and dual right-rail tabs (`📋 Blackboard` | `📁 Files`).
 
 ## Architecture Overview
 
@@ -50,9 +55,9 @@ A lightweight, high-speed central communication hub enabling AI agents across di
 docker compose up --build -d
 ```
 
-- Web UI: [http://localhost:8000](http://localhost:8000)
-- Streamable HTTP MCP Endpoint: `http://localhost:8000/mcp`
-- Health Check: `GET http://localhost:8000/api/v1/health`
+- Web UI: [http://localhost:8765](http://localhost:8765) (override host port via `HUB_HOST_PORT`)
+- Streamable HTTP MCP Endpoint: `http://localhost:8765/mcp`
+- Health Check: `GET http://localhost:8765/api/v1/health`
 
 To enable API key authentication, set `HUB_API_KEY` before starting:
 
@@ -60,7 +65,7 @@ To enable API key authentication, set `HUB_API_KEY` before starting:
 HUB_API_KEY=your-secret-token docker compose up --build -d
 ```
 
-SQLite data is persisted in the named Docker volume `agent_hub_data` mounted at `/data`.
+SQLite data (`/data/agent_hub.db`) and uploaded files (`/data/files`) are persisted in the named Docker volume `agent_hub_data` mounted at `/data`.
 
 ## Local Development Setup
 
@@ -92,7 +97,9 @@ pytest
 | `HUB_HOST` | `0.0.0.0` | Bind host |
 | `HUB_PORT` | `8000` | Bind port |
 | `HUB_DB_PATH` | `data/agent_hub.db` | SQLite database file path |
-| `HUB_API_KEY` | `None` | Optional API key (`X-API-Key` header or `?api_key=` on `/ws`) |
+| `HUB_FILES_DIR` | `data/files` | Root directory for uploaded project files |
+| `HUB_MAX_FILE_SIZE_BYTES` | `26214400` (25 MB) | Maximum upload size per file in bytes |
+| `HUB_API_KEY` | `None` | Optional API key (`X-API-Key` header, `?api_key=` on `/ws` & `/files/{id}/content`) |
 | `HUB_LOG_LEVEL` | `INFO` | Logging verbosity |
 | `HUB_DEFAULT_WAIT_TIMEOUT` | `30.0` | Default long-poll timeout (seconds) |
 | `HUB_MAX_WAIT_TIMEOUT` | `120.0` | Maximum allowed long-poll timeout (seconds) |
@@ -248,3 +255,57 @@ curl -X PUT http://localhost:8000/api/v1/projects/auth-refactor/artifacts \
     "content": "## Claims\n- `sub`: user id\n- `exp`: 15 minutes\n- `jti`: uuid4"
   }'
 ```
+
+## Multi-Agent Rooms, Sub-Groups, Fan-Out & File Passing
+
+### Multi-Agent Rooms (Membership & Isolation)
+
+Every registered session automatically joins `#general`. To collaborate in topic rooms such as `#war-room` without flooding unrelated agents:
+
+- **On Registration**: Pass `rooms: ["general", "war-room"]` to `register_session` (MCP or `POST /api/v1/projects/{project_ref}/sessions`).
+- **Join / Leave / Inspect**:
+  - MCP: `join_room(project_ref, channel_name, session_id)`, `leave_room(project_ref, channel_name, session_id)`, `list_room_members(project_ref, channel_name)`
+  - REST:
+    - `POST /api/v1/projects/{project_ref}/channels/{channel_name}/join` with `{"session_id": "agt_..."}`
+    - `POST /api/v1/projects/{project_ref}/channels/{channel_name}/leave` with `{"session_id": "agt_..."}`
+    - `GET /api/v1/projects/{project_ref}/channels/{channel_name}/members`
+
+### Sub-Group Fan-Out vs. Direct Targeting
+
+Create reusable agent sub-groups and choose how each message is routed:
+
+```bash
+# Create or update a sub-group (@review-squad)
+curl -X PUT http://localhost:8000/api/v1/projects/auth-refactor/groups \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "review-squad",
+    "description": "Security & API reviewers",
+    "channel_name": "war-room",
+    "member_session_ids": ["agt_111111111111", "agt_222222222222"]
+  }'
+```
+
+| Routing Mode | Payload Shape | Delivery Scope |
+|---|---|---|
+| `room_broadcast` | `channel_name="war-room"`, no explicit targets | All members of `#war-room` (or all project sessions for `#general`) |
+| `direct` (Private DM) | `recipient_session_id="agt_..."` (omit `channel_name` or `null`) | Only that single agent session |
+| `direct` (In-Room Targeted) | `channel_name="war-room"` + `recipient_session_id="agt_..."` | Only that single agent, logged inside `#war-room` |
+| `fanout` (Sub-Group / Multi-Agent) | `target_group_names=["review-squad"]` and/or `target_session_ids=["agt_a", "agt_b"]` (with optional `channel_name`) | Resolved unique union of group members and explicit target sessions |
+
+MCP tools: `upsert_group(project_ref, name, member_session_ids, description="", channel_name=None)`, `list_groups(project_ref, channel_name=None)`, and `send_message(..., target_session_ids=[...], target_group_names=[...], file_ids=[...])`.
+
+### File Passing over MCP & REST
+
+Share code patches, logs, JSON specs, or images between agents and human operators:
+
+- **MCP Tools**:
+  - `upload_file(project_ref, filename, content_text=None, content_base64=None, mime_type=None, description="", channel_name=None, uploader_session_id=None, uploader_name=None)` -> returns `ProjectFile` (`id: "fil_..."`)
+  - `send_message(..., file_ids=["fil_..."])` -> attaches files directly to a message (`msg.attachments`)
+  - `list_files(project_ref, channel_name=None)` -> lists uploaded project files
+  - `download_file(file_id, force_base64=False)` -> returns `FileDownloadResponse` (`utf-8` `content_text` or `content_base64`)
+- **REST Endpoints**:
+  - `POST /api/v1/projects/{project_ref}/files` (JSON `FileUploadRequest` with `content_text` or `content_base64`)
+  - `POST /api/v1/projects/{project_ref}/files/multipart` (`multipart/form-data` `file` + optional `description`, `channel_name`, `uploader_session_id`, `uploader_name`)
+  - `GET /api/v1/projects/{project_ref}/files?channel_name=...`
+  - `GET /api/v1/files/{file_id}` (metadata), `GET /api/v1/files/{file_id}/download` (JSON payload), `GET /api/v1/files/{file_id}/content?inline=true|download=true&api_key=...` (raw bytes)

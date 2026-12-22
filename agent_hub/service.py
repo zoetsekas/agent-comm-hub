@@ -3,16 +3,23 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import logging
+from pathlib import Path
 
 from agent_hub.broker import EventBroker
 from agent_hub.config import HubSettings
 from agent_hub.models import (
+    AgentGroup,
     AgentSession,
     Artifact,
     ArtifactUpsert,
     Channel,
     ChannelCreate,
+    FileDownloadResponse,
+    FileUploadRequest,
+    GroupUpsert,
     HubEvent,
     InboxResponse,
     IngestBatchRequest,
@@ -21,8 +28,10 @@ from agent_hub.models import (
     MessageSend,
     Project,
     ProjectCreate,
+    ProjectFile,
     SessionRegister,
     SessionStatus,
+    ValidationError,
 )
 from agent_hub.storage import HubStorage
 
@@ -34,12 +43,17 @@ class HubService:
 
     def __init__(self, settings: HubSettings) -> None:
         self.settings = settings
-        self.storage = HubStorage(settings.db_path)
+        self.storage = HubStorage(
+            settings.db_path,
+            files_dir=settings.files_dir,
+            max_file_size_bytes=settings.max_file_size_bytes,
+        )
         self.broker = EventBroker()
 
     async def startup(self) -> None:
         """Prepare storage directories and initialize the SQLite database."""
         self.settings.ensure_db_dir()
+        self.settings.ensure_files_dir()
         await self.storage.initialize()
         logger.info("HubService started")
 
@@ -85,6 +99,154 @@ class HubService:
     async def list_channels(self, project_ref: str) -> list[Channel]:
         """List all channels in a project."""
         return await self.storage.list_channels(project_ref)
+
+    async def join_room(
+        self,
+        project_ref: str,
+        channel_name: str,
+        session_id: str,
+    ) -> Channel:
+        """Add an agent session to a project room and publish ``channel.updated``."""
+        channel = await self.storage.join_room(project_ref, channel_name, session_id)
+        self.broker.publish(
+            HubEvent(
+                event_type="channel.updated",
+                project_id=channel.project_id,
+                data=channel.model_dump(),
+            )
+        )
+        return channel
+
+    async def leave_room(
+        self,
+        project_ref: str,
+        channel_name: str,
+        session_id: str,
+    ) -> Channel:
+        """Remove an agent session from a project room and publish ``channel.updated``."""
+        channel = await self.storage.leave_room(project_ref, channel_name, session_id)
+        self.broker.publish(
+            HubEvent(
+                event_type="channel.updated",
+                project_id=channel.project_id,
+                data=channel.model_dump(),
+            )
+        )
+        return channel
+
+    async def list_room_members(
+        self,
+        project_ref: str,
+        channel_name: str,
+    ) -> list[AgentSession]:
+        """List sessions currently joined to a project room."""
+        return await self.storage.list_room_members(project_ref, channel_name)
+
+    async def upsert_group(
+        self,
+        project_ref: str,
+        payload: GroupUpsert,
+    ) -> AgentGroup:
+        """Create or update a named agent sub-group and publish ``group.updated``."""
+        group = await self.storage.upsert_group(project_ref, payload)
+        self.broker.publish(
+            HubEvent(
+                event_type="group.updated",
+                project_id=group.project_id,
+                data=group.model_dump(),
+            )
+        )
+        return group
+
+    async def list_groups(
+        self,
+        project_ref: str,
+        channel_name: str | None = None,
+    ) -> list[AgentGroup]:
+        """List named agent sub-groups in a project."""
+        return await self.storage.list_groups(project_ref, channel_name=channel_name)
+
+    async def get_group(self, project_ref: str, group_ref: str) -> AgentGroup:
+        """Retrieve a single agent sub-group by ID or name."""
+        return await self.storage.get_group(project_ref, group_ref)
+
+    async def upload_file(
+        self,
+        project_ref: str,
+        payload: FileUploadRequest,
+    ) -> ProjectFile:
+        """Decode text or base64 upload payload and persist it to project storage."""
+        if payload.content_base64 is not None:
+            compact_b64 = "".join(payload.content_base64.split())
+            try:
+                data = base64.b64decode(compact_b64, validate=True)
+            except (ValueError, binascii.Error) as exc:
+                raise ValidationError("Invalid base64 content in file upload") from exc
+        else:
+            assert payload.content_text is not None
+            data = payload.content_text.encode("utf-8")
+
+        return await self.upload_file_bytes(
+            project_ref=project_ref,
+            filename=payload.filename,
+            data=data,
+            mime_type=payload.mime_type,
+            description=payload.description,
+            channel_name=payload.channel_name,
+            uploader_session_id=payload.uploader_session_id,
+            uploader_name=payload.uploader_name,
+        )
+
+    async def upload_file_bytes(
+        self,
+        project_ref: str,
+        filename: str,
+        data: bytes,
+        mime_type: str | None = None,
+        description: str = "",
+        channel_name: str | None = None,
+        uploader_session_id: str | None = None,
+        uploader_name: str | None = None,
+    ) -> ProjectFile:
+        """Persist raw file bytes in project storage and publish ``file.uploaded``."""
+        project_file = await self.storage.upload_file_bytes(
+            project_ref=project_ref,
+            filename=filename,
+            data=data,
+            mime_type=mime_type,
+            description=description,
+            channel_name=channel_name,
+            uploader_session_id=uploader_session_id,
+            uploader_name=uploader_name,
+        )
+        self.broker.publish(
+            HubEvent(
+                event_type="file.uploaded",
+                project_id=project_file.project_id,
+                data=project_file.model_dump(),
+            )
+        )
+        return project_file
+
+    async def list_files(
+        self,
+        project_ref: str,
+        channel_name: str | None = None,
+    ) -> list[ProjectFile]:
+        """List uploaded files in a project."""
+        return await self.storage.list_files(project_ref, channel_name=channel_name)
+
+    async def get_file(self, file_id: str) -> tuple[ProjectFile, Path]:
+        """Fetch file metadata and on-disk path."""
+        return await self.storage.get_file(file_id)
+
+    async def download_file(
+        self,
+        file_id: str,
+        force_base64: bool = False,
+    ) -> FileDownloadResponse:
+        """Read and return file contents as UTF-8 text or base64."""
+        return await self.storage.download_file(file_id, force_base64=force_base64)
 
     async def register_session(
         self,
@@ -270,6 +432,11 @@ class HubService:
                         return False
                     if event.data.get("sender_session_id") == session_id:
                         return False
+                    targets = event.data.get("target_session_ids") or []
+                    if targets:
+                        return session_id in targets
+                    if event.data.get("routing_mode") in ("direct", "fanout"):
+                        return event.data.get("recipient_session_id") == session_id
                     recipient = event.data.get("recipient_session_id")
                     return recipient is None or recipient == session_id
 

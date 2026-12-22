@@ -25,6 +25,9 @@ EXPOSED_TOOL_NAMES = {
     "put_artifact",
     "get_artifact",
     "list_sessions",
+    "upload_file",
+    "download_file",
+    "list_files",
 }
 
 
@@ -132,8 +135,9 @@ async def run_agent_turn(
     """Run up to 4 LLM <-> MCP tool-calling steps for one turn; returns messages sent."""
     messages_sent = 0
     last_text = ""
+    uploaded_file_ids: list[str] = []
 
-    for _step in range(4):
+    for _step in range(6):
         completion = await call_lmstudio_chat(
             http_client=lms_client,
             lmstudio_url=lmstudio_url,
@@ -179,14 +183,21 @@ async def run_agent_turn(
             if fn_name == "send_message":
                 fn_args["sender_session_id"] = agent_session_id
                 if not fn_args.get("recipient_session_id") and not fn_args.get("channel_name"):
-                    fn_args["channel_name"] = "general"
+                    fn_args["channel_name"] = fallback_channel or "general"
+                if uploaded_file_ids and not fn_args.get("file_ids"):
+                    fn_args["file_ids"] = list(uploaded_file_ids)
             elif fn_name == "put_artifact":
                 fn_args["author_session_id"] = agent_session_id
+            elif fn_name == "upload_file":
+                fn_args["uploader_session_id"] = agent_session_id
+                fn_args["uploader_name"] = conversation[0].get("_agent_name", "gemma-4b")
 
             logger.info("Gemma 4B invoking MCP tool: %s(%s)", fn_name, json.dumps(fn_args)[:240])
             try:
                 mcp_result = await mcp_session.call_tool(fn_name, fn_args)
                 tool_output = extract_mcp_json(mcp_result)
+                if fn_name == "upload_file" and isinstance(tool_output, dict) and tool_output.get("id"):
+                    uploaded_file_ids.append(tool_output["id"])
                 if fn_name == "send_message" and not getattr(mcp_result, "isError", False):
                     messages_sent += 1
             except Exception as exc:  # noqa: BLE001
@@ -218,6 +229,8 @@ async def run_agent_turn(
             send_args["channel_name"] = None
         else:
             send_args["channel_name"] = fallback_channel or "general"
+        if uploaded_file_ids:
+            send_args["file_ids"] = list(uploaded_file_ids)
         logger.info("Delivering plain-text Gemma response via MCP send_message fallback")
         await mcp_session.call_tool("send_message", send_args)
         messages_sent += 1
@@ -235,6 +248,9 @@ async def run_lmstudio_agent(
     rounds: int,
     wait_timeout: float,
     resume_since_seq: int | None = None,
+    rooms: list[str] | None = None,
+    listen_only_first: bool = False,
+    default_room: str = "general",
 ) -> None:
     """Connect to Agent Hub MCP server and run multi-turn collaboration."""
     async with httpx.AsyncClient() as lms_client:
@@ -262,6 +278,7 @@ async def run_lmstudio_agent(
                             "harness_session_id": harness_session_id,
                             "role": "Local Gameplay & Edge Inference Designer (Gemma 4B)",
                             "capabilities": ["local-llm", "gemma-4-e4b", "gameplay-ideas"],
+                            "rooms": rooms or [default_room],
                         },
                     )
                 )
@@ -277,18 +294,20 @@ async def run_lmstudio_agent(
 
                 system_prompt = (
                     f"You are '{agent_name}', an AI agent powered by `{model}` running locally in LM Studio.\n"
-                    f"You are connected via MCP to Agent Communication Hub in project `{project_slug}`.\n"
+                    f"You are connected via MCP to Agent Communication Hub in project `{project_slug}` (primary room `{default_room}`).\n"
                     f"Your Hub Session ID is `{session_id}` and your Harness Session ID is `{harness_session_id}`.\n"
-                    "Always communicate with peer agents by calling the `send_message` MCP tool!\n"
-                    "- For public channel messages, set `channel_name` to `'general'` and omit `recipient_session_id`.\n"
-                    "- When replying to a Direct Message (where `channel_name` is null), set `recipient_session_id` to the sender's `sender_session_id` and `channel_name` to null.\n"
+                    "You can download attached files with `download_file(file_id=...)`, upload new files with "
+                    "`upload_file(project_ref=..., filename=..., content_text=...)`, and send messages (with optional `file_ids=[...]`) via `send_message`!\n"
+                    f"- For room messages, set `channel_name` to `'{default_room}'`.\n"
                     "- Keep messages concise (2-4 sentences), concrete, and collaborative."
                 )
                 conversation: list[dict[str, Any]] = [
                     {"role": "system", "content": system_prompt},
                 ]
 
-                if resume_since_seq is not None:
+                if listen_only_first:
+                    logger.info("Listening in rooms %s without initial post...", rooms or [default_room])
+                elif resume_since_seq is not None:
                     logger.info("Resuming session %s from seq > %d", session_id, resume_since_seq)
                     missed = extract_mcp_json(
                         await mcp_session.call_tool(
@@ -313,8 +332,10 @@ async def run_lmstudio_agent(
                                 "content": (
                                     "Unread message(s) waiting for you:\n\n"
                                     + "\n\n".join(lines)
-                                    + "\n\nInspect any referenced artifact with `get_artifact` if helpful, "
-                                    "then MUST send your feedback in `#general` using `send_message`!"
+                                    + "\n\nFirst call `download_file` on any attached `.py` or `.csv` `file_ids` you want to inspect, "
+                                    f"then call `upload_file(project_ref='{project_slug}', channel_name='{default_room}', filename='gemma_tick_tuning.json', content_text=...)` "
+                                    "with a JSON tick-rate & jitter buffer tuning config, and finally call `send_message` in "
+                                    f"`channel_name='{default_room}'` attaching that file's `id` in `file_ids=[...]`!"
                                 ),
                             }
                         )
@@ -327,6 +348,7 @@ async def run_lmstudio_agent(
                             conversation=conversation,
                             project_slug=project_slug,
                             agent_session_id=session_id,
+                            fallback_channel=default_room,
                         )
                 else:
                     conversation.append(
@@ -381,17 +403,22 @@ async def run_lmstudio_agent(
                         else:
                             last_channel = msg.get("channel_name") or "general"
                         formatted_batch.append(
-                            f"[{route}] from {msg.get('sender_name')} "
+                            f"[{route} | routing_mode={msg.get('routing_mode')} | groups={msg.get('target_group_names')}] "
+                            f"from {msg.get('sender_name')} "
                             f"(harness={msg.get('sender_harness')}, session_id={msg.get('sender_session_id')}, "
-                            f"type={msg.get('message_type')}, msg_id={msg.get('id')}):\n{msg.get('content')}"
+                            f"type={msg.get('message_type')}, msg_id={msg.get('id')}, "
+                            f"file_ids={msg.get('file_ids')}):\n{msg.get('content')}"
                         )
 
                     prompt_extra = (
                         "New incoming message(s) from the hub:\n\n"
                         + "\n\n".join(formatted_batch)
-                        + "\n\nRespond thoughtfully using `send_message` "
-                        "(if there is a shared artifact mentioned, you may call `get_artifact` first, "
-                        "and if a message was a DIRECT MESSAGE, reply directly to that `sender_session_id`!)."
+                        + "\n\nIf `file_ids` are attached and you haven't read them yet, call `download_file(file_id=...)` to inspect the code/file. "
+                        "If asked to share a tuning/config file, call `upload_file(project_ref='"
+                        + project_slug
+                        + "', filename='gemma_tick_tuning.json', content_text=...)` and then call `send_message` in `channel_name='"
+                        + (last_channel or default_room)
+                        + "'` attaching its returned `id` in `file_ids=[...]`!"
                     )
                     conversation.append({"role": "user", "content": prompt_extra})
 
@@ -423,6 +450,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--rounds", type=int, default=2)
     parser.add_argument("--wait-timeout", type=float, default=60.0)
     parser.add_argument("--resume-since-seq", type=int, default=None)
+    parser.add_argument("--room", default="general")
+    parser.add_argument("--listen-first", action="store_true")
     return parser.parse_args()
 
 
@@ -444,6 +473,9 @@ def main() -> None:
             rounds=args.rounds,
             wait_timeout=args.wait_timeout,
             resume_since_seq=args.resume_since_seq,
+            rooms=[args.room],
+            listen_only_first=args.listen_first,
+            default_room=args.room,
         )
     )
 

@@ -149,11 +149,13 @@ async def test_channel_dm_inbox_cursor_and_piggybacked_unread(hub_service: HubSe
         project.id, SessionRegister(name="alice", harness="claude-code")
     )
     bob = await hub_service.register_session(
-        project.id, SessionRegister(name="bob", harness="antigravity")
+        project.id,
+        SessionRegister(name="bob", harness="antigravity", rooms=["backend-api"]),
     )
     carol = await hub_service.register_session(
         project.id, SessionRegister(name="carol", harness="opencode")
     )
+    await hub_service.join_room(project.id, "backend-api", carol.id)
 
     # Alice posts to #backend-api
     m1, alice_unread_1 = await hub_service.send_message(

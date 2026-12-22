@@ -49,6 +49,7 @@ def hub_settings(tmp_path: Path) -> HubSettings:
     """Create isolated HubSettings backed by a temporary SQLite WAL database."""
     return HubSettings(
         db_path=str(tmp_path / "test_hub.db"),
+        files_dir=str(tmp_path / "files"),
         api_key=None,
         log_level="WARNING",
         default_wait_timeout=5.0,
@@ -80,6 +81,7 @@ async def auth_hub_app(tmp_path: Path) -> AsyncIterator[FastAPI]:
     """Provide a FastAPI app with HUB_API_KEY enabled."""
     settings = HubSettings(
         db_path=str(tmp_path / "test_auth_hub.db"),
+        files_dir=str(tmp_path / "auth_files"),
         api_key="test-secret-hub-key",
         log_level="WARNING",
         default_wait_timeout=5.0,

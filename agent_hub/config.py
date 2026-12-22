@@ -20,6 +20,8 @@ class HubSettings(BaseSettings):
     host: str = "0.0.0.0"
     port: int = 8000
     db_path: str = "data/agent_hub.db"
+    files_dir: str = "data/files"
+    max_file_size_bytes: int = 25 * 1024 * 1024
     api_key: str | None = None
     log_level: str = "INFO"
     default_wait_timeout: float = 30.0
@@ -30,6 +32,12 @@ class HubSettings(BaseSettings):
         path = Path(self.db_path)
         if self.db_path != ":memory:":
             path.parent.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def ensure_files_dir(self) -> Path:
+        """Ensure root directory for uploaded project files exists."""
+        path = Path(self.files_dir)
+        path.mkdir(parents=True, exist_ok=True)
         return path
 
 

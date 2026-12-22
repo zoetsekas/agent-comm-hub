@@ -14,25 +14,33 @@ from fastapi import (
     APIRouter,
     Body,
     Depends,
+    File,
+    Form,
     Header,
     HTTPException,
     Query,
     Request,
+    UploadFile,
     WebSocket,
     WebSocketDisconnect,
     status,
 )
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from agent_hub import __version__
 from agent_hub.config import HubSettings
 from agent_hub.models import (
+    AgentGroup,
     AgentSession,
     Artifact,
     ArtifactUpsert,
     Channel,
     ChannelCreate,
     ConflictError,
+    FileDownloadResponse,
+    FileUploadRequest,
+    GroupUpsert,
     InboxResponse,
     IngestBatchRequest,
     IngestBatchResponse,
@@ -41,6 +49,8 @@ from agent_hub.models import (
     NotFoundError,
     Project,
     ProjectCreate,
+    ProjectFile,
+    RoomMembershipRequest,
     SessionHeartbeat,
     SessionRegister,
 )
@@ -101,23 +111,54 @@ def get_service(request: Request) -> HubService:
     return request.app.state.service
 
 
-async def require_api_key(
+def _verify_api_key(
     request: Request,
-    authorization: str | None = Header(default=None),
-    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+    *,
+    authorization: str | None = None,
+    x_api_key: str | None = None,
+    query_api_key: str | None = None,
 ) -> None:
-    """Enforce optional API key authentication when ``settings.api_key`` is configured."""
+    """Validate optional API key and raise 401 on failure."""
     settings = get_settings(request)
     if not is_api_key_valid(
         settings.api_key,
         authorization=authorization,
         x_api_key=x_api_key,
+        query_api_key=query_api_key,
     ):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or missing API key",
             headers={"WWW-Authenticate": "Bearer"},
         )
+
+
+async def require_api_key(
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+) -> None:
+    """Enforce optional API key authentication when ``settings.api_key`` is configured."""
+    _verify_api_key(
+        request,
+        authorization=authorization,
+        x_api_key=x_api_key,
+    )
+
+
+async def require_api_key_or_query(
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+    api_key: str | None = Query(default=None),
+) -> None:
+    """Enforce API key via headers or ``?api_key=`` query param for browser file links."""
+    _verify_api_key(
+        request,
+        authorization=authorization,
+        x_api_key=x_api_key,
+        query_api_key=api_key,
+    )
 
 
 def _raise_http_error(exc: Exception) -> NoReturn:
@@ -409,6 +450,208 @@ async def get_artifact(
 ) -> Artifact:
     """Retrieve a shared project blackboard artifact by key."""
     return await _call_service(service.get_artifact(project_ref, key))
+
+
+@router.post(
+    "/projects/{project_ref}/channels/{channel_name}/join",
+    response_model=Channel,
+    dependencies=[Depends(require_api_key)],
+)
+async def join_room(
+    project_ref: str,
+    channel_name: str,
+    payload: RoomMembershipRequest,
+    service: HubService = Depends(get_service),
+) -> Channel:
+    """Join an agent session to a project room/channel."""
+    return await _call_service(
+        service.join_room(project_ref, channel_name, payload.session_id)
+    )
+
+
+@router.post(
+    "/projects/{project_ref}/channels/{channel_name}/leave",
+    response_model=Channel,
+    dependencies=[Depends(require_api_key)],
+)
+async def leave_room(
+    project_ref: str,
+    channel_name: str,
+    payload: RoomMembershipRequest,
+    service: HubService = Depends(get_service),
+) -> Channel:
+    """Remove an agent session from a project room/channel."""
+    return await _call_service(
+        service.leave_room(project_ref, channel_name, payload.session_id)
+    )
+
+
+@router.get(
+    "/projects/{project_ref}/channels/{channel_name}/members",
+    response_model=list[AgentSession],
+    dependencies=[Depends(require_api_key)],
+)
+async def list_room_members(
+    project_ref: str,
+    channel_name: str,
+    service: HubService = Depends(get_service),
+) -> list[AgentSession]:
+    """List agent sessions currently belonging to a project room/channel."""
+    return await _call_service(service.list_room_members(project_ref, channel_name))
+
+
+@router.get(
+    "/projects/{project_ref}/groups",
+    response_model=list[AgentGroup],
+    dependencies=[Depends(require_api_key)],
+)
+async def list_groups(
+    project_ref: str,
+    channel_name: str | None = Query(default=None),
+    service: HubService = Depends(get_service),
+) -> list[AgentGroup]:
+    """List named agent sub-groups in a project, optionally filtered by channel."""
+    return await _call_service(service.list_groups(project_ref, channel_name=channel_name))
+
+
+@router.put(
+    "/projects/{project_ref}/groups",
+    response_model=AgentGroup,
+    dependencies=[Depends(require_api_key)],
+)
+async def upsert_group(
+    project_ref: str,
+    payload: GroupUpsert,
+    service: HubService = Depends(get_service),
+) -> AgentGroup:
+    """Create or update a named agent sub-group in a project."""
+    return await _call_service(service.upsert_group(project_ref, payload))
+
+
+@router.get(
+    "/projects/{project_ref}/groups/{group_ref}",
+    response_model=AgentGroup,
+    dependencies=[Depends(require_api_key)],
+)
+async def get_group(
+    project_ref: str,
+    group_ref: str,
+    service: HubService = Depends(get_service),
+) -> AgentGroup:
+    """Retrieve a named agent sub-group by ID or name."""
+    return await _call_service(service.get_group(project_ref, group_ref))
+
+
+@router.post(
+    "/projects/{project_ref}/files",
+    response_model=ProjectFile,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_api_key)],
+)
+async def upload_file(
+    project_ref: str,
+    payload: FileUploadRequest,
+    service: HubService = Depends(get_service),
+) -> ProjectFile:
+    """Upload a text or base64-encoded binary file to a project."""
+    return await _call_service(service.upload_file(project_ref, payload))
+
+
+@router.post(
+    "/projects/{project_ref}/files/multipart",
+    response_model=ProjectFile,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_api_key)],
+)
+async def upload_file_multipart(
+    project_ref: str,
+    file: UploadFile = File(...),
+    description: str = Form(default=""),
+    channel_name: str | None = Form(default=None),
+    uploader_session_id: str | None = Form(default=None),
+    uploader_name: str | None = Form(default=None),
+    service: HubService = Depends(get_service),
+) -> ProjectFile:
+    """Upload a binary or text file to a project via multipart/form-data."""
+    data = await file.read()
+    return await _call_service(
+        service.upload_file_bytes(
+            project_ref,
+            filename=file.filename or "",
+            data=data,
+            mime_type=file.content_type,
+            description=description,
+            channel_name=channel_name,
+            uploader_session_id=uploader_session_id,
+            uploader_name=uploader_name,
+        )
+    )
+
+
+@router.get(
+    "/projects/{project_ref}/files",
+    response_model=list[ProjectFile],
+    dependencies=[Depends(require_api_key)],
+)
+async def list_files(
+    project_ref: str,
+    channel_name: str | None = Query(default=None),
+    service: HubService = Depends(get_service),
+) -> list[ProjectFile]:
+    """List uploaded files in a project, optionally filtered by channel."""
+    return await _call_service(service.list_files(project_ref, channel_name=channel_name))
+
+
+@router.get(
+    "/files/{file_id}",
+    response_model=ProjectFile,
+    dependencies=[Depends(require_api_key)],
+)
+async def get_file_metadata(
+    file_id: str,
+    service: HubService = Depends(get_service),
+) -> ProjectFile:
+    """Retrieve metadata for an uploaded project file."""
+    meta, _path = await _call_service(service.get_file(file_id))
+    return meta
+
+
+@router.get(
+    "/files/{file_id}/download",
+    response_model=FileDownloadResponse,
+    dependencies=[Depends(require_api_key)],
+)
+async def download_file_payload(
+    file_id: str,
+    force_base64: bool = Query(default=False),
+    service: HubService = Depends(get_service),
+) -> FileDownloadResponse:
+    """Download a project file's metadata and UTF-8 text or base64 payload."""
+    return await _call_service(service.download_file(file_id, force_base64=force_base64))
+
+
+@router.get(
+    "/files/{file_id}/content",
+    dependencies=[Depends(require_api_key_or_query)],
+)
+async def get_file_content(
+    file_id: str,
+    download: bool = Query(default=False),
+    service: HubService = Depends(get_service),
+) -> FileResponse:
+    """Serve raw file bytes inline or as an attachment for browser links."""
+    meta, path = await _call_service(service.get_file(file_id))
+    if not path.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"File content missing on disk for {file_id}",
+        )
+    return FileResponse(
+        path=path,
+        media_type=meta.mime_type,
+        filename=meta.filename,
+        content_disposition_type="attachment" if download else "inline",
+    )
 
 
 @ws_router.websocket("/ws")

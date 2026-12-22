@@ -8,6 +8,7 @@ services:
       - agent_hub_data:/data
     environment:
       - HUB_DB_PATH=/data/agent_hub.db
+      - HUB_FILES_DIR=/data/files
       - HUB_LOG_LEVEL=INFO
       - HUB_API_KEY=${HUB_API_KEY:-}
     restart: unless-stopped

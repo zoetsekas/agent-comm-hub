@@ -6,6 +6,7 @@ import re
 import uuid
 from datetime import UTC, datetime
 from enum import StrEnum
+from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
@@ -44,6 +45,8 @@ class HarnessType(StrEnum):
 
 SessionStatus = Literal["online", "busy", "listening", "offline"]
 
+RoutingMode = Literal["room_broadcast", "direct", "fanout"]
+
 MessageType = Literal[
     "chat",
     "question",
@@ -62,6 +65,9 @@ EventType = Literal[
     "session.updated",
     "project.created",
     "channel.created",
+    "channel.updated",
+    "group.updated",
+    "file.uploaded",
     "artifact.updated",
 ]
 
@@ -101,6 +107,27 @@ def _clean_optional_str(value: str | None) -> str | None:
         return None
     cleaned = value.strip()
     return cleaned or None
+
+
+def _clean_unique_ids(values: list[str]) -> list[str]:
+    cleaned = [item.strip() for item in values if item and item.strip()]
+    return list(dict.fromkeys(cleaned))
+
+
+def _normalize_slug_list(values: list[str]) -> list[str]:
+    normalized = [slugify(item) for item in values if item and item.strip()]
+    return list(dict.fromkeys(normalized))
+
+
+def sanitize_filename(value: str) -> str:
+    """Extract and validate a safe basename for an uploaded file."""
+    if not isinstance(value, str):
+        raise ValidationError("Filename must be a string")
+    normalized = value.strip().replace("\\", "/")
+    safe_name = Path(normalized).name.strip()
+    if not safe_name or safe_name in {".", ".."}:
+        raise ValidationError("Filename cannot be empty or a directory reference")
+    return safe_name
 
 
 class ProjectCreate(BaseModel):
@@ -168,7 +195,132 @@ class Channel(BaseModel):
     project_id: str
     name: str
     topic: str = ""
+    member_session_ids: list[str] = Field(default_factory=list)
+    member_count: int = 0
     created_at: str
+
+
+class RoomMembershipRequest(BaseModel):
+    """Payload to add or remove a session from a project room."""
+
+    session_id: str
+
+    @field_validator("session_id")
+    @classmethod
+    def _validate_session_id(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValidationError("session_id cannot be empty")
+        return cleaned
+
+
+class GroupUpsert(BaseModel):
+    """Payload to create or update a named agent sub-group."""
+
+    name: str
+    description: str = ""
+    channel_name: str | None = None
+    member_session_ids: list[str] = Field(default_factory=list)
+
+    @field_validator("name")
+    @classmethod
+    def _normalize_name(cls, value: str) -> str:
+        return slugify(value)
+
+    @field_validator("description")
+    @classmethod
+    def _clean_description(cls, value: str) -> str:
+        return value.strip()
+
+    @field_validator("channel_name")
+    @classmethod
+    def _normalize_channel(cls, value: str | None) -> str | None:
+        cleaned = _clean_optional_str(value)
+        return slugify(cleaned) if cleaned is not None else None
+
+    @field_validator("member_session_ids")
+    @classmethod
+    def _clean_members(cls, value: list[str]) -> list[str]:
+        return _clean_unique_ids(value)
+
+
+class AgentGroup(BaseModel):
+    """Named sub-group of agent sessions for targeted fan-out."""
+
+    id: str
+    project_id: str
+    name: str
+    description: str = ""
+    channel_name: str | None = None
+    member_session_ids: list[str] = Field(default_factory=list)
+    member_names: list[str] = Field(default_factory=list)
+    created_at: str
+
+
+class FileUploadRequest(BaseModel):
+    """Payload to upload a text or base64-encoded file into a project."""
+
+    filename: str
+    content_text: str | None = None
+    content_base64: str | None = None
+    mime_type: str | None = None
+    description: str = ""
+    channel_name: str | None = None
+    uploader_session_id: str | None = None
+    uploader_name: str | None = None
+
+    @field_validator("filename")
+    @classmethod
+    def _validate_filename(cls, value: str) -> str:
+        return sanitize_filename(value)
+
+    @field_validator("description")
+    @classmethod
+    def _clean_description(cls, value: str) -> str:
+        return value.strip()
+
+    @field_validator("mime_type", "uploader_session_id", "uploader_name")
+    @classmethod
+    def _clean_optional_text(cls, value: str | None) -> str | None:
+        return _clean_optional_str(value)
+
+    @field_validator("channel_name")
+    @classmethod
+    def _normalize_channel(cls, value: str | None) -> str | None:
+        cleaned = _clean_optional_str(value)
+        return slugify(cleaned) if cleaned is not None else None
+
+    @model_validator(mode="after")
+    def _require_content(self) -> FileUploadRequest:
+        if self.content_text is None and self.content_base64 is None:
+            raise ValidationError("At least one of content_text or content_base64 must be provided")
+        return self
+
+
+class ProjectFile(BaseModel):
+    """Stored project file metadata."""
+
+    id: str
+    project_id: str
+    channel_name: str | None = None
+    filename: str
+    mime_type: str
+    size_bytes: int
+    sha256: str
+    description: str = ""
+    uploader_session_id: str | None = None
+    uploader_name: str = "unknown"
+    download_url: str
+    created_at: str
+
+
+class FileDownloadResponse(BaseModel):
+    """File metadata paired with decoded UTF-8 text or base64 payload."""
+
+    file: ProjectFile
+    encoding: Literal["utf-8", "base64"]
+    content_text: str | None = None
+    content_base64: str | None = None
 
 
 class SessionRegister(BaseModel):
@@ -180,6 +332,7 @@ class SessionRegister(BaseModel):
     session_id: str | None = None
     role: str = ""
     capabilities: list[str] = Field(default_factory=list)
+    rooms: list[str] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
     @field_validator("name")
@@ -209,6 +362,11 @@ class SessionRegister(BaseModel):
     @classmethod
     def _clean_capabilities(cls, value: list[str]) -> list[str]:
         return [item.strip() for item in value if item.strip()]
+
+    @field_validator("rooms")
+    @classmethod
+    def _normalize_rooms(cls, value: list[str]) -> list[str]:
+        return _normalize_slug_list(value)
 
 
 class SessionHeartbeat(BaseModel):
@@ -243,6 +401,9 @@ class MessageSend(BaseModel):
     sender_harness_session_id: str | None = None
     channel_name: str | None = "general"
     recipient_session_id: str | None = None
+    target_session_ids: list[str] = Field(default_factory=list)
+    target_group_names: list[str] = Field(default_factory=list)
+    file_ids: list[str] = Field(default_factory=list)
     message_type: MessageType = "chat"
     content: str
     reply_to_id: str | None = None
@@ -276,6 +437,16 @@ class MessageSend(BaseModel):
         cleaned = value.strip().lower()
         return cleaned or None
 
+    @field_validator("target_session_ids", "file_ids")
+    @classmethod
+    def _clean_id_lists(cls, value: list[str]) -> list[str]:
+        return _clean_unique_ids(value)
+
+    @field_validator("target_group_names")
+    @classmethod
+    def _normalize_target_groups(cls, value: list[str]) -> list[str]:
+        return _normalize_slug_list(value)
+
     @field_validator("content")
     @classmethod
     def _validate_content(cls, value: str) -> str:
@@ -290,12 +461,19 @@ class MessageSend(BaseModel):
             and self.channel_name is not None
             and bool(self.channel_name.strip())
         )
-        if self.channel_name is None or not self.channel_name.strip():
-            self.channel_name = None if self.recipient_session_id else "general"
-        else:
+        if self._channel_explicit:
+            assert self.channel_name is not None
             normalized = slugify(self.channel_name)
             if normalized != self.channel_name:
                 self.channel_name = normalized
+        elif self.recipient_session_id or (
+            self.target_session_ids and not self.target_group_names
+        ):
+            if self.channel_name is not None:
+                self.channel_name = None
+        else:
+            if self.channel_name != "general":
+                self.channel_name = "general"
         return self
 
 
@@ -312,6 +490,12 @@ class Message(BaseModel):
     sender_harness_session_id: str | None = None
     recipient_session_id: str | None = None
     recipient_name: str | None = None
+    routing_mode: RoutingMode = "room_broadcast"
+    target_session_ids: list[str] = Field(default_factory=list)
+    target_names: list[str] = Field(default_factory=list)
+    target_group_names: list[str] = Field(default_factory=list)
+    file_ids: list[str] = Field(default_factory=list)
+    attachments: list[ProjectFile] = Field(default_factory=list)
     message_type: MessageType
     content: str
     reply_to_id: str | None = None

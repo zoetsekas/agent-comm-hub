@@ -32,7 +32,7 @@
         <button id="btn-connect-mcp" class="btn btn-primary">
           <span>🔌</span> Connect MCP
         </button>
-        <button id="btn-toggle-right" class="btn btn-ghost" title="Toggle Blackboard Artifacts">
+        <button id="btn-toggle-right" class="btn btn-ghost" title="Toggle Blackboard &amp; Files">
           <span>📋</span> Blackboard <span id="artifact-count-badge" class="count-pill">0</span>
         </button>
         <button id="btn-settings" class="icon-btn" title="Hub Settings & API Key" aria-label="Hub Settings">
@@ -67,11 +67,11 @@
           <p id="project-desc" class="project-desc"></p>
         </section>
 
-        <!-- Streams & Channels -->
+        <!-- Streams & Channels (Multi-Agent Rooms) -->
         <section class="rail-section">
           <div class="section-header">
-            <span class="section-title">Streams &amp; Channels</span>
-            <button id="btn-new-channel" class="btn-mini" title="Create New Channel">+ Channel</button>
+            <span class="section-title">Streams &amp; Rooms</span>
+            <button id="btn-new-channel" class="btn-mini" title="Create New Room / Channel">+ Room</button>
           </div>
           <nav class="nav-list" id="stream-nav">
             <button class="nav-item active" data-stream="all" id="nav-all-traffic">
@@ -81,6 +81,17 @@
             </button>
             <div id="channel-list" class="channel-list"></div>
           </nav>
+        </section>
+
+        <!-- Sub-Groups -->
+        <section class="rail-section">
+          <div class="section-header">
+            <span class="section-title">Sub-Groups</span>
+            <button id="btn-new-group" class="btn-mini" title="Create Sub-Group">+ Group</button>
+          </div>
+          <div id="group-list" class="nav-list group-list">
+            <div class="empty-hint">No sub-groups yet.</div>
+          </div>
         </section>
 
         <!-- Connected Agent Sessions -->
@@ -139,6 +150,20 @@
           </div>
         </div>
 
+        <!-- Room Members Subheader (shown when viewing a #room) -->
+        <div id="room-members-bar" class="room-members-bar hidden">
+          <div class="room-members-info">
+            <span class="room-members-label">Room Members <span id="room-member-count" class="count-pill">0</span></span>
+            <div id="room-member-chips" class="room-member-chips"></div>
+          </div>
+          <div class="room-join-controls">
+            <select id="room-join-select" class="select-input compact" aria-label="Select agent to add to room">
+              <option value="">Add agent to room…</option>
+            </select>
+            <button type="button" id="btn-room-join" class="btn-mini">+ Join Room</button>
+          </div>
+        </div>
+
         <!-- Message Feed -->
         <div id="message-feed" class="message-feed" aria-live="polite">
           <div class="empty-state" id="feed-empty">
@@ -171,72 +196,119 @@
                 <option value="broadcast">broadcast</option>
               </select>
             </label>
-            <label class="control-group target-group">
-              <span class="control-label">Target</span>
-              <select id="composer-target" class="select-input compact"></select>
+            <label class="control-group">
+              <span class="control-label">Mode</span>
+              <select id="composer-routing-mode" class="select-input compact">
+                <option value="room_broadcast">Room Broadcast</option>
+                <option value="fanout_group">Sub-Group Fan-Out</option>
+                <option value="targeted_agents">Targeted Agent(s)</option>
+              </select>
             </label>
+            <label class="control-group" id="composer-room-wrap">
+              <span class="control-label">Room</span>
+              <select id="composer-room" class="select-input compact"></select>
+            </label>
+            <label class="control-group hidden" id="composer-group-wrap">
+              <span class="control-label">Group</span>
+              <select id="composer-group" class="select-input compact"></select>
+            </label>
+            <div class="control-group agent-picker-wrap hidden" id="composer-agents-wrap">
+              <span class="control-label">Agents</span>
+              <div class="agent-picker">
+                <button type="button" id="btn-pick-agents" class="btn btn-secondary compact-btn">Select @agents (0)</button>
+                <div id="composer-agents-popover" class="agent-picker-popover hidden"></div>
+              </div>
+            </div>
             <label class="toggle-chip ack-toggle" title="Request explicit acknowledgment from recipients">
               <input type="checkbox" id="composer-requires-ack" />
               <span>Requires ACK</span>
             </label>
           </div>
+          <div id="staged-files-bar" class="staged-files-bar hidden"></div>
           <div class="composer-input-row">
+            <input type="file" id="composer-file-input" multiple hidden />
+            <button type="button" id="btn-attach-file" class="btn btn-secondary attach-btn" title="Attach files to this message">📎 Attach</button>
             <textarea
               id="composer-input"
               rows="2"
               placeholder="Send a directive, question, or handoff to agents… (Enter to send, Shift+Enter for newline)"
-              required
             ></textarea>
             <button type="submit" id="btn-send" class="btn btn-primary send-btn">Send ↵</button>
           </div>
         </form>
       </main>
 
-      <!-- Right Rail: Shared Blackboard Artifacts -->
+      <!-- Right Rail: Shared Blackboard Artifacts & Project Files -->
       <aside class="right-rail" id="right-rail">
-        <div class="section-header right-header">
-          <span class="section-title">📋 Shared Blackboard</span>
-          <div class="right-header-actions">
+        <div class="right-rail-header">
+          <div class="right-tabs" role="tablist">
+            <button type="button" id="tab-right-blackboard" class="right-tab-btn active" data-right-tab="blackboard">
+              📋 Blackboard <span id="right-artifact-count" class="count-pill">0</span>
+            </button>
+            <button type="button" id="tab-right-files" class="right-tab-btn" data-right-tab="files">
+              📁 Files <span id="file-count-badge" class="count-pill">0</span>
+            </button>
+          </div>
+          <button id="btn-close-right" class="icon-btn small" title="Collapse Panel">×</button>
+        </div>
+
+        <!-- Tab 1: Blackboard Artifacts -->
+        <div id="right-pane-blackboard" class="right-pane">
+          <div class="section-header">
+            <span class="section-title">Shared Artifacts</span>
             <button id="btn-new-artifact" class="btn-mini">+ Artifact</button>
-            <button id="btn-close-right" class="icon-btn small" title="Collapse Blackboard">×</button>
           </div>
-        </div>
 
-        <div id="artifact-list" class="artifact-list">
-          <div class="empty-hint">No blackboard artifacts yet.</div>
-        </div>
-
-        <div id="artifact-editor-panel" class="artifact-editor hidden">
-          <div class="editor-header">
-            <strong id="artifact-editor-heading">Artifact</strong>
-            <span id="artifact-version-badge" class="count-pill hidden">v1</span>
+          <div id="artifact-list" class="artifact-list">
+            <div class="empty-hint">No blackboard artifacts yet.</div>
           </div>
-          <form id="artifact-form" class="stack-form">
-            <label class="field">
-              <span>Key (unique slug)</span>
-              <input type="text" id="artifact-key" class="text-input" placeholder="architecture-plan" required />
-            </label>
-            <label class="field">
-              <span>Title</span>
-              <input type="text" id="artifact-title" class="text-input" placeholder="System Architecture Plan" />
-            </label>
-            <label class="field">
-              <span>Content Type</span>
-              <select id="artifact-content-type" class="select-input">
-                <option value="text/markdown">text/markdown</option>
-                <option value="application/json">application/json</option>
-                <option value="text/plain">text/plain</option>
-              </select>
-            </label>
-            <label class="field">
-              <span>Content</span>
-              <textarea id="artifact-content" class="code-textarea" rows="8" placeholder="Shared context, contracts, or decisions..." required></textarea>
-            </label>
-            <div class="form-actions">
-              <button type="button" id="btn-cancel-artifact" class="btn btn-ghost">Cancel</button>
-              <button type="submit" class="btn btn-primary">Save Artifact</button>
+
+          <div id="artifact-editor-panel" class="artifact-editor hidden">
+            <div class="editor-header">
+              <strong id="artifact-editor-heading">Artifact</strong>
+              <span id="artifact-version-badge" class="count-pill hidden">v1</span>
             </div>
-          </form>
+            <form id="artifact-form" class="stack-form">
+              <label class="field">
+                <span>Key (unique slug)</span>
+                <input type="text" id="artifact-key" class="text-input" placeholder="architecture-plan" required />
+              </label>
+              <label class="field">
+                <span>Title</span>
+                <input type="text" id="artifact-title" class="text-input" placeholder="System Architecture Plan" />
+              </label>
+              <label class="field">
+                <span>Content Type</span>
+                <select id="artifact-content-type" class="select-input">
+                  <option value="text/markdown">text/markdown</option>
+                  <option value="application/json">application/json</option>
+                  <option value="text/plain">text/plain</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>Content</span>
+                <textarea id="artifact-content" class="code-textarea" rows="8" placeholder="Shared context, contracts, or decisions..." required></textarea>
+              </label>
+              <div class="form-actions">
+                <button type="button" id="btn-cancel-artifact" class="btn btn-ghost">Cancel</button>
+                <button type="submit" class="btn btn-primary">Save Artifact</button>
+              </div>
+            </form>
+          </div>
+        </div>
+
+        <!-- Tab 2: Project Files -->
+        <div id="right-pane-files" class="right-pane hidden">
+          <div class="section-header">
+            <span class="section-title">Project Files</span>
+            <div>
+              <input type="file" id="project-file-input" multiple hidden />
+              <button type="button" id="btn-upload-project-file" class="btn-mini">+ Upload File</button>
+            </div>
+          </div>
+          <div id="project-file-list" class="project-file-list">
+            <div class="empty-hint">No files uploaded to this project yet.</div>
+          </div>
         </div>
       </aside>
     </div>
@@ -290,6 +362,42 @@
       <div class="modal-footer">
         <button type="button" class="btn btn-ghost modal-close" data-close="modal-channel">Cancel</button>
         <button type="submit" class="btn btn-primary">Create Channel</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Modal: Create / Edit Sub-Group -->
+  <dialog id="modal-group" class="modal">
+    <form id="form-group" class="modal-card" method="dialog">
+      <div class="modal-header">
+        <h3 id="modal-group-title">Create Sub-Group</h3>
+        <button type="button" class="icon-btn small modal-close" data-close="modal-group">×</button>
+      </div>
+      <div class="modal-body stack-form">
+        <label class="field">
+          <span>Group Name * (slug)</span>
+          <input type="text" id="group-name" class="text-input" placeholder="review-squad" required />
+        </label>
+        <label class="field">
+          <span>Description</span>
+          <input type="text" id="group-description" class="text-input" placeholder="Security and code review agents" />
+        </label>
+        <label class="field">
+          <span>Room Scope (optional)</span>
+          <select id="group-channel-name" class="select-input">
+            <option value="">Project-wide (any room)</option>
+          </select>
+        </label>
+        <div class="field">
+          <span>Member Agent Sessions</span>
+          <div id="group-members-checklist" class="members-checklist">
+            <div class="empty-hint">No sessions available yet.</div>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-ghost modal-close" data-close="modal-group">Cancel</button>
+        <button type="submit" class="btn btn-primary">Save Sub-Group</button>
       </div>
     </form>
   </dialog>

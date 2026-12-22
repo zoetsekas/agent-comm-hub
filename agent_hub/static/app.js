@@ -1,5 +1,5 @@
 /**
- * Agent Communication Hub — Mission Control Web UI
+ * Agent Communication Hub — Mission Control Web UI (V2)
  * Modular Vanilla ES6 controller connecting REST + WebSockets.
  */
 
@@ -67,11 +67,16 @@ const state = {
   projects: [],
   activeProject: null,
   channels: [],
+  groups: [],
   sessions: [],
   artifacts: [],
+  files: [],
+  stagedFiles: [],
+  composerTargetAgentIds: new Set(),
+  rightTab: "blackboard", // 'blackboard' | 'files'
   messages: [],
   messageIds: new Set(),
-  stream: { mode: "all", value: null }, // mode: 'all' | 'channel' | 'dm'
+  stream: { mode: "all", value: null }, // mode: 'all' | 'channel' | 'group' | 'dm'
   replyToId: null,
   ingestTab: "json",
   mcpTab: "claude",
@@ -96,7 +101,9 @@ function cacheElements() {
     "btn-settings",
     "btn-new-project",
     "btn-new-channel",
+    "btn-new-group",
     "btn-new-artifact",
+    "btn-upload-project-file",
     "btn-refresh-stream",
     "project-select",
     "project-meta",
@@ -108,10 +115,16 @@ function cacheElements() {
     "nav-all-traffic",
     "all-msg-count",
     "channel-list",
+    "group-list",
     "session-list",
     "session-count-badge",
     "active-stream-title",
     "active-stream-subtitle",
+    "room-members-bar",
+    "room-member-count",
+    "room-member-chips",
+    "room-join-select",
+    "btn-room-join",
     "filter-search",
     "filter-harness",
     "filter-type",
@@ -124,10 +137,27 @@ function cacheElements() {
     "btn-clear-reply",
     "composer-operator",
     "composer-type",
-    "composer-target",
+    "composer-routing-mode",
+    "composer-room-wrap",
+    "composer-room",
+    "composer-group-wrap",
+    "composer-group",
+    "composer-agents-wrap",
+    "btn-pick-agents",
+    "composer-agents-popover",
     "composer-requires-ack",
+    "staged-files-bar",
+    "composer-file-input",
+    "btn-attach-file",
     "composer-input",
+    "btn-send",
     "artifact-count-badge",
+    "right-artifact-count",
+    "file-count-badge",
+    "tab-right-blackboard",
+    "tab-right-files",
+    "right-pane-blackboard",
+    "right-pane-files",
     "artifact-list",
     "artifact-editor-panel",
     "artifact-editor-heading",
@@ -138,6 +168,8 @@ function cacheElements() {
     "artifact-content-type",
     "artifact-content",
     "btn-cancel-artifact",
+    "project-file-input",
+    "project-file-list",
     "modal-project",
     "form-new-project",
     "new-project-name",
@@ -147,6 +179,13 @@ function cacheElements() {
     "form-new-channel",
     "new-channel-name",
     "new-channel-topic",
+    "modal-group",
+    "form-group",
+    "modal-group-title",
+    "group-name",
+    "group-description",
+    "group-channel-name",
+    "group-members-checklist",
     "modal-ingest",
     "ingest-default-channel",
     "ingest-auto-register",
@@ -191,6 +230,34 @@ function formatTime(isoStr) {
   const d = new Date(isoStr);
   if (Number.isNaN(d.getTime())) return isoStr;
   return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+}
+
+function formatBytes(bytes) {
+  const num = Number(bytes || 0);
+  if (num < 1024) return `${num} B`;
+  if (num < 1024 * 1024) return `${(num / 1024).toFixed(1)} KB`;
+  if (num < 1024 * 1024 * 1024) return `${(num / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(num / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function fileIcon(mimeType, filename) {
+  const mime = (mimeType || "").toLowerCase();
+  const name = (filename || "").toLowerCase();
+  if (mime.startsWith("image/")) return "🖼️";
+  if (mime.includes("json") || name.endsWith(".json")) return "🧾";
+  if (
+    mime.startsWith("text/") ||
+    /\.(md|py|js|ts|tsx|jsx|html|css|txt|yml|yaml|toml|sh|sql)$/.test(name)
+  ) {
+    return "📄";
+  }
+  return "📦";
+}
+
+function fileContentUrl(fileId, inline = true) {
+  const modeParam = inline ? "download=false" : "download=true";
+  const keyParam = state.apiKey ? `&api_key=${encodeURIComponent(state.apiKey)}` : "";
+  return `/api/v1/files/${encodeURIComponent(fileId)}/content?${modeParam}${keyParam}`;
 }
 
 function harnessClass(harness) {
@@ -238,7 +305,7 @@ async function copyText(text, label = "Copied") {
 
 async function apiFetch(path, options = {}) {
   const headers = new Headers(options.headers || {});
-  if (options.body && !headers.has("Content-Type")) {
+  if (options.body && !(options.body instanceof FormData) && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
   if (state.apiKey) {
@@ -277,10 +344,15 @@ async function loadProjects(preferredRef = null) {
     if (state.projects.length === 0) {
       state.activeProject = null;
       state.channels = [];
+      state.groups = [];
       state.sessions = [];
       state.artifacts = [];
+      state.files = [];
+      state.stagedFiles = [];
+      state.composerTargetAgentIds = new Set();
       clearMessages();
       renderAllLists();
+      renderStagedFiles();
       return;
     }
 
@@ -308,32 +380,67 @@ async function selectProject(projectRef) {
 
   renderProjectMeta();
   state.stream = { mode: "all", value: null };
+  state.stagedFiles = [];
+  state.composerTargetAgentIds = new Set();
+  el["composer-routing-mode"].value = "room_broadcast";
   clearReply();
   closeArtifactEditor();
+  renderStagedFiles();
 
-  await Promise.all([loadChannels(), loadSessions(), loadArtifacts()]);
+  await Promise.all([
+    loadChannels(),
+    loadSessions(),
+    loadGroups(),
+    loadArtifacts(),
+    loadFiles(),
+  ]);
   await loadMessages();
   renderAllLists();
 }
 
 async function loadChannels() {
   if (!state.activeProject) return;
-  state.channels = await apiFetch(`/api/v1/projects/${encodeURIComponent(state.activeProject.id)}/channels`);
+  state.channels = await apiFetch(
+    `/api/v1/projects/${encodeURIComponent(state.activeProject.id)}/channels`
+  );
   renderChannels();
+  renderComposerTargets();
+  renderRoomMembersBar();
+}
+
+async function loadGroups() {
+  if (!state.activeProject) return;
+  state.groups = await apiFetch(
+    `/api/v1/projects/${encodeURIComponent(state.activeProject.id)}/groups`
+  );
+  renderGroups();
   renderComposerTargets();
 }
 
 async function loadSessions() {
   if (!state.activeProject) return;
-  state.sessions = await apiFetch(`/api/v1/projects/${encodeURIComponent(state.activeProject.id)}/sessions`);
+  state.sessions = await apiFetch(
+    `/api/v1/projects/${encodeURIComponent(state.activeProject.id)}/sessions`
+  );
   renderSessions();
   renderComposerTargets();
+  renderRoomMembersBar();
 }
 
 async function loadArtifacts() {
   if (!state.activeProject) return;
-  state.artifacts = await apiFetch(`/api/v1/projects/${encodeURIComponent(state.activeProject.id)}/artifacts`);
+  state.artifacts = await apiFetch(
+    `/api/v1/projects/${encodeURIComponent(state.activeProject.id)}/artifacts`
+  );
   renderArtifacts();
+}
+
+async function loadFiles() {
+  if (!state.activeProject) return;
+  state.files = await apiFetch(
+    `/api/v1/projects/${encodeURIComponent(state.activeProject.id)}/files`
+  );
+  renderFiles();
 }
 
 async function loadMessages() {
@@ -373,15 +480,49 @@ function insertMessageState(msg) {
   return true;
 }
 
+function upsertChannelState(ch) {
+  if (!ch?.name) return;
+  const idx = state.channels.findIndex((c) => c.id === ch.id || c.name === ch.name);
+  if (idx >= 0) {
+    state.channels[idx] = ch;
+  } else {
+    state.channels.push(ch);
+  }
+}
+
+function upsertGroupState(grp) {
+  if (!grp?.name) return;
+  const idx = state.groups.findIndex((g) => g.id === grp.id || g.name === grp.name);
+  if (idx >= 0) {
+    state.groups[idx] = grp;
+  } else {
+    state.groups.push(grp);
+  }
+}
+
+function upsertFileState(file) {
+  if (!file?.id) return;
+  const idx = state.files.findIndex((f) => f.id === file.id);
+  if (idx >= 0) {
+    state.files[idx] = file;
+  } else {
+    state.files.unshift(file);
+  }
+}
+
 function messageMatchesActiveStream(msg) {
   if (state.stream.mode === "all") return true;
   if (state.stream.mode === "channel") {
-    return msg.channel_name === state.stream.value && !msg.recipient_session_id;
+    return msg.channel_name === state.stream.value;
+  }
+  if (state.stream.mode === "group") {
+    return Array.isArray(msg.target_group_names) && msg.target_group_names.includes(state.stream.value);
   }
   if (state.stream.mode === "dm") {
     return (
       msg.sender_session_id === state.stream.value ||
-      msg.recipient_session_id === state.stream.value
+      msg.recipient_session_id === state.stream.value ||
+      (Array.isArray(msg.target_session_ids) && msg.target_session_ids.includes(state.stream.value))
     );
   }
   return true;
@@ -395,6 +536,9 @@ function messageMatchesFilters(msg) {
   if (harness && (msg.sender_harness || "").toLowerCase() !== harness) return false;
   if (msgType && msg.message_type !== msgType) return false;
   if (query) {
+    const attachmentNames = Array.isArray(msg.attachments)
+      ? msg.attachments.map((a) => a.filename).join(" ")
+      : "";
     const haystack = [
       msg.content,
       msg.sender_name,
@@ -404,6 +548,9 @@ function messageMatchesFilters(msg) {
       msg.channel_name,
       msg.id,
       msg.recipient_name,
+      ...(msg.target_names || []),
+      ...(msg.target_group_names || []),
+      attachmentNames,
     ]
       .filter(Boolean)
       .join(" ")
@@ -418,10 +565,13 @@ function messageMatchesFilters(msg) {
 function renderAllLists() {
   renderProjectMeta();
   renderChannels();
+  renderGroups();
   renderSessions();
   renderComposerTargets();
   renderStreamHeader();
+  renderRoomMembersBar();
   renderArtifacts();
+  renderFiles();
 }
 
 function renderProjectSelector() {
@@ -463,11 +613,41 @@ function renderChannels() {
   el["channel-list"].innerHTML = state.channels
     .map((ch) => {
       const active = state.stream.mode === "channel" && state.stream.value === ch.name;
+      const memberCount = ch.member_count ?? (ch.member_session_ids ? ch.member_session_ids.length : 0);
       return `
         <button class="nav-item ${active ? "active" : ""}" data-channel="${escapeHtml(ch.name)}" title="${escapeHtml(ch.topic || ch.name)}">
           <span class="nav-icon">#</span>
           <span class="nav-label">${escapeHtml(ch.name)}</span>
+          <span class="nav-badge" title="${memberCount} room member(s)">${escapeHtml(memberCount)}</span>
         </button>
+      `;
+    })
+    .join("");
+}
+
+function renderGroups() {
+  if (state.groups.length === 0) {
+    el["group-list"].innerHTML = '<div class="empty-hint">No sub-groups yet.</div>';
+    return;
+  }
+
+  el["group-list"].innerHTML = state.groups
+    .map((g) => {
+      const active = state.stream.mode === "group" && state.stream.value === g.name;
+      const count = g.member_session_ids ? g.member_session_ids.length : 0;
+      const scopeTag = g.channel_name
+        ? `<span class="group-scope-tag">#${escapeHtml(g.channel_name)}</span>`
+        : "";
+      return `
+        <div class="group-item-row">
+          <button type="button" class="nav-item ${active ? "active" : ""}" data-group="${escapeHtml(g.name)}" title="${escapeHtml(g.description || `Target @${g.name}`)}">
+            <span class="group-at-badge">@${escapeHtml(g.name)}</span>
+            <span class="nav-label"></span>
+            ${scopeTag}
+            <span class="nav-badge" title="${count} member(s)">${escapeHtml(count)}</span>
+          </button>
+          <button type="button" class="btn-mini group-edit-btn" data-edit-group="${escapeHtml(g.name)}" title="Edit @${escapeHtml(g.name)}">✎</button>
+        </div>
       `;
     })
     .join("");
@@ -509,46 +689,200 @@ function renderSessions() {
     .join("");
 }
 
-function renderComposerTargets() {
-  const select = el["composer-target"];
-  const currentVal = select.value;
-  const channelOptions = state.channels.map(
-    (ch) => `<option value="channel:${escapeHtml(ch.name)}">#${escapeHtml(ch.name)}</option>`
-  );
-  if (channelOptions.length === 0) {
-    channelOptions.push('<option value="channel:general">#general</option>');
+function renderRoomMembersBar() {
+  const bar = el["room-members-bar"];
+  if (state.stream.mode !== "channel" || !state.stream.value) {
+    bar.classList.add("hidden");
+    return;
   }
 
-  const dmOptions = state.sessions.map(
-    (s) =>
-      `<option value="dm:${escapeHtml(s.id)}">DM → @${escapeHtml(s.name)} (${escapeHtml(s.harness)})</option>`
-  );
+  bar.classList.remove("hidden");
+  const ch = state.channels.find((c) => c.name === state.stream.value);
+  const memberIds = ch?.member_session_ids || [];
+  const memberCount = ch?.member_count ?? memberIds.length;
+  el["room-member-count"].textContent = String(memberCount);
 
-  select.innerHTML = `
-    <optgroup label="Channels">${channelOptions.join("")}</optgroup>
-    ${dmOptions.length ? `<optgroup label="Direct Messages">${dmOptions.join("")}</optgroup>` : ""}
-  `;
-
-  if (state.stream.mode === "channel" && state.stream.value) {
-    select.value = `channel:${state.stream.value}`;
-  } else if (state.stream.mode === "dm" && state.stream.value) {
-    select.value = `dm:${state.stream.value}`;
-  } else if (currentVal && [...select.options].some((o) => o.value === currentVal)) {
-    select.value = currentVal;
+  const sessions = sessionLookupMap();
+  if (memberIds.length === 0) {
+    el["room-member-chips"].innerHTML = '<span class="hint-text">No explicit members in this room yet.</span>';
   } else {
-    select.value = "channel:general";
+    el["room-member-chips"].innerHTML = memberIds
+      .map((sid) => {
+        const s = sessions.get(sid);
+        const name = s ? s.name : sid;
+        const status = s ? s.status : "offline";
+        const harness = s ? s.harness : "unknown";
+        return `
+          <span class="room-member-chip" title="${escapeHtml(name)} (${escapeHtml(harness)} · ${escapeHtml(sid)})">
+            <span class="status-dot status-${escapeHtml(status)}"></span>
+            <span>@${escapeHtml(name)}</span>
+            <span class="chip-harness">${escapeHtml(harness)}</span>
+            <button type="button" class="chip-leave-btn" data-leave-room-session="${escapeHtml(sid)}" title="Remove @${escapeHtml(name)} from #${escapeHtml(state.stream.value)}">×</button>
+          </span>
+        `;
+      })
+      .join("");
   }
+
+  const memberSet = new Set(memberIds);
+  const nonMembers = state.sessions.filter((s) => !memberSet.has(s.id));
+  const joinSelect = el["room-join-select"];
+  if (nonMembers.length === 0) {
+    joinSelect.innerHTML = '<option value="">All sessions joined</option>';
+    joinSelect.disabled = true;
+    el["btn-room-join"].disabled = true;
+  } else {
+    joinSelect.disabled = false;
+    el["btn-room-join"].disabled = false;
+    joinSelect.innerHTML = [
+      '<option value="">Add agent to room…</option>',
+      ...nonMembers.map(
+        (s) =>
+          `<option value="${escapeHtml(s.id)}">@${escapeHtml(s.name)} (${escapeHtml(s.harness)})</option>`
+      ),
+    ].join("");
+  }
+}
+
+function updateComposerModeVisibility() {
+  const mode = el["composer-routing-mode"].value;
+  el["composer-group-wrap"].classList.toggle("hidden", mode !== "fanout_group");
+  el["composer-agents-wrap"].classList.toggle("hidden", mode !== "targeted_agents");
+  if (mode !== "targeted_agents") {
+    el["composer-agents-popover"].classList.add("hidden");
+  }
+}
+
+function updatePickAgentsButtonLabel() {
+  const sessions = sessionLookupMap();
+  const validIds = [...state.composerTargetAgentIds].filter((id) => sessions.has(id));
+  state.composerTargetAgentIds = new Set(validIds);
+  if (validIds.length === 0) {
+    el["btn-pick-agents"].textContent = "Select @agents (0)";
+    return;
+  }
+  const names = validIds.map((id) => `@${sessions.get(id).name}`);
+  el["btn-pick-agents"].textContent =
+    names.length <= 2 ? names.join(", ") : `${names[0]}, ${names[1]} +${names.length - 2}`;
+}
+
+function renderComposerTargets() {
+  const mode = el["composer-routing-mode"].value;
+  const roomSelect = el["composer-room"];
+  const prevRoomVal = roomSelect.value;
+
+  const channelOpts = state.channels.map(
+    (ch) => `<option value="${escapeHtml(ch.name)}">#${escapeHtml(ch.name)}</option>`
+  );
+  if (channelOpts.length === 0) {
+    channelOpts.push('<option value="general">#general</option>');
+  }
+  if (mode === "targeted_agents") {
+    channelOpts.unshift('<option value="">🔒 Private DM (no room)</option>');
+  }
+  roomSelect.innerHTML = channelOpts.join("");
+
+  if (mode === "targeted_agents" && state.stream.mode === "dm") {
+    roomSelect.value = "";
+  } else if (state.stream.mode === "channel" && state.stream.value) {
+    roomSelect.value = state.stream.value;
+  } else if ([...roomSelect.options].some((o) => o.value === prevRoomVal)) {
+    roomSelect.value = prevRoomVal;
+  } else if (mode === "targeted_agents" && prevRoomVal === "") {
+    roomSelect.value = "";
+  } else {
+    roomSelect.value = state.channels.some((c) => c.name === "general")
+      ? "general"
+      : state.channels[0]?.name || "general";
+  }
+
+  // Group dropdown
+  const groupSelect = el["composer-group"];
+  const prevGroupVal = groupSelect.value;
+  if (state.groups.length === 0) {
+    groupSelect.innerHTML = '<option value="">No sub-groups yet</option>';
+  } else {
+    groupSelect.innerHTML = state.groups
+      .map((g) => {
+        const count = g.member_session_ids ? g.member_session_ids.length : 0;
+        return `<option value="${escapeHtml(g.name)}">@${escapeHtml(g.name)} (${count})</option>`;
+      })
+      .join("");
+    if (state.stream.mode === "group" && state.stream.value) {
+      groupSelect.value = state.stream.value;
+    } else if ([...groupSelect.options].some((o) => o.value === prevGroupVal)) {
+      groupSelect.value = prevGroupVal;
+    }
+  }
+
+  // Targeted Agents popover checklist
+  const popover = el["composer-agents-popover"];
+  if (state.sessions.length === 0) {
+    popover.innerHTML = '<div class="empty-hint">No sessions registered yet.</div>';
+  } else {
+    popover.innerHTML = state.sessions
+      .map((s) => {
+        const checked = state.composerTargetAgentIds.has(s.id) ? "checked" : "";
+        return `
+          <label class="agent-check-item">
+            <span class="agent-check-left">
+              <input type="checkbox" value="${escapeHtml(s.id)}" ${checked} />
+              <span class="status-dot status-${escapeHtml(s.status || "online")}"></span>
+              <span>@${escapeHtml(s.name)}</span>
+            </span>
+            <span class="harness-badge ${harnessClass(s.harness)}">${escapeHtml(s.harness)}</span>
+          </label>
+        `;
+      })
+      .join("");
+  }
+
+  updatePickAgentsButtonLabel();
+  updateComposerModeVisibility();
+}
+
+function renderStagedFiles() {
+  const bar = el["staged-files-bar"];
+  if (state.stagedFiles.length === 0) {
+    bar.innerHTML = "";
+    bar.classList.add("hidden");
+    return;
+  }
+  bar.classList.remove("hidden");
+  bar.innerHTML = state.stagedFiles
+    .map(
+      (f) => `
+      <span class="staged-file-chip" title="${escapeHtml(f.mime_type)} · ${escapeHtml(f.id)}">
+        <span>${fileIcon(f.mime_type, f.filename)}</span>
+        <span>${escapeHtml(f.filename)}</span>
+        <span class="staged-file-size">${escapeHtml(formatBytes(f.size_bytes))}</span>
+        <button type="button" class="staged-file-remove" data-remove-staged="${escapeHtml(f.id)}" title="Remove attachment">×</button>
+      </span>
+    `
+    )
+    .join("");
 }
 
 function renderStreamHeader() {
   const sessions = sessionLookupMap();
   if (state.stream.mode === "all") {
     el["active-stream-title"].textContent = "⚡ All Project Traffic";
-    el["active-stream-subtitle"].textContent = "Unified live feed across all channels & DMs";
+    el["active-stream-subtitle"].textContent = "Unified live feed across all rooms, sub-groups & DMs";
   } else if (state.stream.mode === "channel") {
     const ch = state.channels.find((c) => c.name === state.stream.value);
+    const memberCount = ch?.member_count ?? (ch?.member_session_ids ? ch.member_session_ids.length : 0);
+    const topicText = ch?.topic ? `${ch.topic} · ` : "";
     el["active-stream-title"].textContent = `#${state.stream.value}`;
-    el["active-stream-subtitle"].textContent = ch?.topic || "Channel stream";
+    el["active-stream-subtitle"].textContent = `${topicText}${memberCount} room member${memberCount === 1 ? "" : "s"}`;
+  } else if (state.stream.mode === "group") {
+    const grp = state.groups.find((g) => g.name === state.stream.value);
+    const membersText = grp?.member_names?.length
+      ? `Members: ${grp.member_names.map((n) => `@${n}`).join(", ")}`
+      : `${grp?.member_session_ids?.length ?? 0} member(s)`;
+    el["active-stream-title"].textContent = `👥 @${state.stream.value}`;
+    el["active-stream-subtitle"].textContent = grp?.description
+      ? `${grp.description} · ${membersText}`
+      : membersText;
   } else if (state.stream.mode === "dm") {
     const target = sessions.get(state.stream.value);
     el["active-stream-title"].textContent = `💬 DM · @${target?.name || state.stream.value}`;
@@ -560,7 +894,9 @@ function renderStreamHeader() {
 
 function renderMessages() {
   const feed = el["message-feed"];
-  const visible = state.messages.filter(messageMatchesFilters);
+  const visible = state.messages.filter(
+    (m) => messageMatchesActiveStream(m) && messageMatchesFilters(m)
+  );
   const sessions = sessionLookupMap();
 
   if (visible.length === 0) {
@@ -574,15 +910,113 @@ function renderMessages() {
   feed.innerHTML = visible.map((m) => renderMessageCardHtml(m, sessions)).join("");
 }
 
+function buildRoutingBadgeHtml(m, sessions) {
+  const mode = m.routing_mode || (m.recipient_session_id ? "direct" : "room_broadcast");
+
+  if (mode === "fanout") {
+    const parts = [];
+    if (Array.isArray(m.target_group_names) && m.target_group_names.length > 0) {
+      parts.push(m.target_group_names.map((g) => `@${g}`).join(", "));
+    }
+    const targetNames = resolveTargetNames(m, sessions);
+    if (targetNames.length > 0) {
+      const agentsStr = targetNames.map((n) => `@${n}`).join(", ");
+      parts.push(
+        Array.isArray(m.target_group_names) && m.target_group_names.length > 0
+          ? `(${agentsStr})`
+          : agentsStr
+      );
+    }
+    const prefix = m.channel_name ? `#${m.channel_name} · ` : "";
+    const detail = parts.length > 0 ? ` → ${parts.join(" ")}` : "";
+    return {
+      html: `<span class="routing-pill routing-fanout">${escapeHtml(`${prefix}FAN-OUT${detail}`)}</span>`,
+      isDm: false,
+      isFanout: true,
+    };
+  }
+
+  if (mode === "direct") {
+    const targetNames = resolveTargetNames(m, sessions);
+    const targetLabel = targetNames[0] || m.recipient_name || m.recipient_session_id || "agent";
+    if (m.channel_name) {
+      return {
+        html: `<span class="routing-pill routing-inroom-direct">${escapeHtml(`#${m.channel_name} → @${targetLabel}`)}</span>`,
+        isDm: false,
+        isFanout: false,
+      };
+    }
+    return {
+      html: `<span class="routing-pill routing-dm">${escapeHtml(`DM → @${targetLabel}`)}</span>`,
+      isDm: true,
+      isFanout: false,
+    };
+  }
+
+  return {
+    html: `<span class="routing-pill routing-broadcast">${escapeHtml(`#${m.channel_name || "general"}`)}</span>`,
+    isDm: false,
+    isFanout: false,
+  };
+}
+
+function resolveTargetNames(m, sessions) {
+  if (Array.isArray(m.target_names) && m.target_names.length > 0) {
+    return m.target_names;
+  }
+  const ids = [];
+  if (m.recipient_session_id) ids.push(m.recipient_session_id);
+  if (Array.isArray(m.target_session_ids)) {
+    for (const id of m.target_session_ids) {
+      if (!ids.includes(id)) ids.push(id);
+    }
+  }
+  return ids.map((id) => {
+    if (id === m.recipient_session_id && m.recipient_name) return m.recipient_name;
+    return sessions.get(id)?.name || id;
+  });
+}
+
+function renderMessageAttachmentsHtml(attachments) {
+  if (!Array.isArray(attachments) || attachments.length === 0) return "";
+  const cards = attachments
+    .map((att) => {
+      const inlineUrl = fileContentUrl(att.id, true);
+      const downloadUrl = fileContentUrl(att.id, false);
+      const isImage = typeof att.mime_type === "string" && att.mime_type.startsWith("image/");
+      const thumbHtml = isImage
+        ? `<a class="attachment-thumb-wrap" href="${escapeHtml(inlineUrl)}" target="_blank" rel="noopener"><img class="attachment-thumb" src="${escapeHtml(inlineUrl)}" alt="${escapeHtml(att.filename)}" loading="lazy" /></a>`
+        : "";
+
+      return `
+        <div class="attachment-card">
+          <div class="attachment-row">
+            <div class="attachment-main">
+              <span class="attachment-icon">${fileIcon(att.mime_type, att.filename)}</span>
+              <div class="attachment-info">
+                <span class="attachment-name">${escapeHtml(att.filename)}</span>
+                <span class="attachment-meta">${escapeHtml(formatBytes(att.size_bytes))} · ${escapeHtml(att.mime_type || "application/octet-stream")} · by ${escapeHtml(att.uploader_name || "unknown")}</span>
+              </div>
+            </div>
+            <div class="attachment-actions">
+              <a class="btn-mini attachment-link" href="${escapeHtml(inlineUrl)}" target="_blank" rel="noopener">Open</a>
+              <a class="btn-mini attachment-link" href="${escapeHtml(downloadUrl)}" download="${escapeHtml(att.filename)}">Download</a>
+            </div>
+          </div>
+          ${thumbHtml}
+        </div>
+      `;
+    })
+    .join("");
+  return `<div class="msg-attachments">${cards}</div>`;
+}
+
 function renderMessageCardHtml(m, sessions) {
-  const isDm = Boolean(m.recipient_session_id);
-  const recipient = m.recipient_session_id ? sessions.get(m.recipient_session_id) : null;
-  const targetLabel = isDm
-    ? `DM → @${m.recipient_name || recipient?.name || m.recipient_session_id}`
-    : `#${m.channel_name || "general"}`;
+  const routing = buildRoutingBadgeHtml(m, sessions);
 
   const cardClasses = ["message-card"];
-  if (isDm) cardClasses.push("is-dm");
+  if (routing.isDm) cardClasses.push("is-dm");
+  if (routing.isFanout) cardClasses.push("is-fanout");
   if (m.message_type === "blocker") cardClasses.push("is-blocker");
   if (m.message_type === "human" || m.sender_harness === "human-ui") cardClasses.push("is-human");
 
@@ -598,6 +1032,8 @@ function renderMessageCardHtml(m, sessions) {
     ? `<button type="button" class="reply-ref-btn" data-jump-msg="${escapeHtml(m.reply_to_id)}">↩ replying to ${escapeHtml(m.reply_to_id)}</button>`
     : "";
 
+  const attachmentsHtml = renderMessageAttachmentsHtml(m.attachments);
+
   const hasMeta = m.metadata && Object.keys(m.metadata).length > 0;
   const metaHtml = hasMeta
     ? `<details class="msg-metadata"><summary>Metadata (${Object.keys(m.metadata).length} keys)</summary><pre>${escapeHtml(JSON.stringify(m.metadata, null, 2))}</pre></details>`
@@ -612,7 +1048,7 @@ function renderMessageCardHtml(m, sessions) {
           <span class="harness-badge ${harnessClass(m.sender_harness)}">${escapeHtml(m.sender_harness)}</span>
         </div>
         <div class="msg-meta-right">
-          <span class="msg-target ${isDm ? "dm" : ""}">${escapeHtml(targetLabel)}</span>
+          ${routing.html}
           <span class="type-badge type-${escapeHtml(m.message_type)}">${escapeHtml(m.message_type)}</span>
           ${ackBadge}
           <span class="msg-time" title="${escapeHtml(m.created_at)}">${escapeHtml(formatTime(m.created_at))}</span>
@@ -625,6 +1061,7 @@ function renderMessageCardHtml(m, sessions) {
           : ""
       }
       <div class="msg-content">${formatMessageContent(m.content)}</div>
+      ${attachmentsHtml}
       ${metaHtml}
     </article>
   `;
@@ -637,7 +1074,10 @@ function scrollFeedToBottom(force = false) {
 }
 
 function renderArtifacts() {
-  el["artifact-count-badge"].textContent = String(state.artifacts.length);
+  const countStr = String(state.artifacts.length);
+  el["artifact-count-badge"].textContent = countStr;
+  el["right-artifact-count"].textContent = countStr;
+
   if (state.artifacts.length === 0) {
     el["artifact-list"].innerHTML = '<div class="empty-hint">No blackboard artifacts yet.</div>';
     return;
@@ -657,6 +1097,55 @@ function renderArtifacts() {
     `
     )
     .join("");
+}
+
+function renderFiles() {
+  el["file-count-badge"].textContent = String(state.files.length);
+  if (state.files.length === 0) {
+    el["project-file-list"].innerHTML = '<div class="empty-hint">No files uploaded to this project yet.</div>';
+    return;
+  }
+
+  el["project-file-list"].innerHTML = state.files
+    .map((f) => {
+      const inlineUrl = fileContentUrl(f.id, true);
+      const downloadUrl = fileContentUrl(f.id, false);
+      const isImage = typeof f.mime_type === "string" && f.mime_type.startsWith("image/");
+      const thumbHtml = isImage
+        ? `<a href="${escapeHtml(inlineUrl)}" target="_blank" rel="noopener"><img class="attachment-thumb" src="${escapeHtml(inlineUrl)}" alt="${escapeHtml(f.filename)}" loading="lazy" /></a>`
+        : "";
+      const roomTag = f.channel_name ? `<span>#${escapeHtml(f.channel_name)}</span>` : "";
+
+      return `
+        <div class="project-file-card" data-file-id="${escapeHtml(f.id)}">
+          <div class="project-file-top">
+            <span class="project-file-name">${fileIcon(f.mime_type, f.filename)} ${escapeHtml(f.filename)}</span>
+            <span class="count-pill">${escapeHtml(formatBytes(f.size_bytes))}</span>
+          </div>
+          <div class="project-file-meta">
+            <span>${escapeHtml(f.mime_type)}</span>
+            <span>by ${escapeHtml(f.uploader_name || "unknown")}</span>
+            ${roomTag}
+          </div>
+          ${f.description ? `<div class="hint-text">${escapeHtml(f.description)}</div>` : ""}
+          ${thumbHtml}
+          <div class="project-file-actions">
+            <a class="btn-mini attachment-link" href="${escapeHtml(inlineUrl)}" target="_blank" rel="noopener">Open</a>
+            <a class="btn-mini attachment-link" href="${escapeHtml(downloadUrl)}" download="${escapeHtml(f.filename)}">Download</a>
+            <button type="button" class="btn-mini" data-attach-existing-file="${escapeHtml(f.id)}">📎 Attach</button>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+}
+
+function setRightTab(tab) {
+  state.rightTab = tab === "files" ? "files" : "blackboard";
+  el["tab-right-blackboard"].classList.toggle("active", state.rightTab === "blackboard");
+  el["tab-right-files"].classList.toggle("active", state.rightTab === "files");
+  el["right-pane-blackboard"].classList.toggle("hidden", state.rightTab !== "blackboard");
+  el["right-pane-files"].classList.toggle("hidden", state.rightTab !== "files");
 }
 
 function openArtifactEditor(artifact = null) {
@@ -683,6 +1172,54 @@ function openArtifactEditor(artifact = null) {
 
 function closeArtifactEditor() {
   el["artifact-editor-panel"].classList.add("hidden");
+}
+
+/* ---------- Group Modal ---------- */
+
+function openGroupModal(group = null) {
+  if (!state.activeProject) {
+    showToast("Select or create a project first", "error");
+    return;
+  }
+
+  el["form-group"].reset();
+  el["modal-group-title"].textContent = group ? `Edit Sub-Group @${group.name}` : "Create Sub-Group";
+  el["group-name"].value = group?.name || "";
+  el["group-name"].readOnly = Boolean(group);
+  el["group-description"].value = group?.description || "";
+
+  const channelSelect = el["group-channel-name"];
+  channelSelect.innerHTML = [
+    '<option value="">Project-wide (any room)</option>',
+    ...state.channels.map(
+      (ch) => `<option value="${escapeHtml(ch.name)}">#${escapeHtml(ch.name)}</option>`
+    ),
+  ].join("");
+  channelSelect.value = group?.channel_name || "";
+
+  const selectedIds = new Set(group?.member_session_ids || []);
+  const checklist = el["group-members-checklist"];
+  if (state.sessions.length === 0) {
+    checklist.innerHTML = '<div class="empty-hint">No agent sessions registered in this project yet.</div>';
+  } else {
+    checklist.innerHTML = state.sessions
+      .map((s) => {
+        const checked = selectedIds.has(s.id) ? "checked" : "";
+        return `
+          <label class="member-check-row">
+            <span class="member-check-left">
+              <input type="checkbox" name="group_member_id" value="${escapeHtml(s.id)}" ${checked} />
+              <span class="status-dot status-${escapeHtml(s.status || "online")}"></span>
+              <span class="member-check-name">@${escapeHtml(s.name)}</span>
+            </span>
+            <span class="harness-badge ${harnessClass(s.harness)}">${escapeHtml(s.harness)}</span>
+          </label>
+        `;
+      })
+      .join("");
+  }
+
+  el["modal-group"].showModal();
 }
 
 /* ---------- WebSocket Real-Time Engine ---------- */
@@ -729,7 +1266,14 @@ function connectWebSocket() {
     }, 25000);
 
     if (wasReconnect && state.activeProject) {
-      Promise.all([loadChannels(), loadSessions(), loadArtifacts(), loadMessages()]).catch(() => {});
+      Promise.all([
+        loadChannels(),
+        loadSessions(),
+        loadGroups(),
+        loadArtifacts(),
+        loadFiles(),
+        loadMessages(),
+      ]).catch(() => {});
     }
   };
 
@@ -807,14 +1351,27 @@ function handleHubEvent(event) {
     }
     renderSessions();
     renderComposerTargets();
-  } else if (event_type === "channel.created") {
+    renderRoomMembersBar();
+  } else if (event_type === "channel.created" || event_type === "channel.updated") {
     const ch = data?.channel ?? data;
     if (!ch?.name) return;
-    if (!state.channels.some((c) => c.name === ch.name)) {
-      state.channels.push(ch);
-      renderChannels();
-      renderComposerTargets();
-    }
+    upsertChannelState(ch);
+    renderChannels();
+    renderComposerTargets();
+    renderStreamHeader();
+    renderRoomMembersBar();
+  } else if (event_type === "group.updated") {
+    const grp = data?.group ?? data;
+    if (!grp?.name) return;
+    upsertGroupState(grp);
+    renderGroups();
+    renderComposerTargets();
+    renderStreamHeader();
+  } else if (event_type === "file.uploaded") {
+    const file = data?.file ?? data;
+    if (!file?.id) return;
+    upsertFileState(file);
+    renderFiles();
   } else if (event_type === "artifact.updated") {
     const art = data?.artifact ?? data;
     if (!art?.key) return;
@@ -828,7 +1385,28 @@ function handleHubEvent(event) {
   }
 }
 
-/* ---------- Composer & Reply ---------- */
+/* ---------- File Upload & Composer ---------- */
+
+async function uploadMultipartFile(file, channelName = null) {
+  if (!state.activeProject) {
+    throw new Error("Select or create a project first");
+  }
+  const formData = new FormData();
+  formData.append("file", file);
+  const operatorName = el["composer-operator"].value.trim() || "human-operator";
+  formData.append("uploader_name", operatorName);
+  if (channelName) {
+    formData.append("channel_name", channelName);
+  }
+
+  const uploaded = await apiFetch(
+    `/api/v1/projects/${encodeURIComponent(state.activeProject.id)}/files/multipart`,
+    { method: "POST", body: formData }
+  );
+  upsertFileState(uploaded);
+  renderFiles();
+  return uploaded;
+}
 
 function setReplyTo(msgId, senderName) {
   state.replyToId = msgId;
@@ -849,21 +1427,43 @@ async function handleSendMessage(e) {
     return;
   }
 
-  const content = el["composer-input"].value.trim();
-  if (!content) return;
+  let content = el["composer-input"].value.trim();
+  if (!content && state.stagedFiles.length > 0) {
+    content = `Shared attached file(s): ${state.stagedFiles.map((f) => f.filename).join(", ")}`;
+  }
+  if (!content) {
+    el["composer-input"].focus();
+    return;
+  }
 
   const operatorName = el["composer-operator"].value.trim() || "human-operator";
   localStorage.setItem(STORAGE_KEYS.OPERATOR_NAME, operatorName);
 
-  const targetVal = el["composer-target"].value || "channel:general";
-  let channelName = "general";
+  const routingMode = el["composer-routing-mode"].value;
+  const selectedRoom = el["composer-room"].value;
+  let channelName = selectedRoom || "general";
   let recipientSessionId = null;
+  let targetSessionIds = [];
+  let targetGroupNames = [];
 
-  if (targetVal.startsWith("dm:")) {
-    channelName = null;
-    recipientSessionId = targetVal.slice(3);
-  } else if (targetVal.startsWith("channel:")) {
-    channelName = targetVal.slice(8);
+  if (routingMode === "fanout_group") {
+    const selectedGroup = el["composer-group"].value;
+    if (!selectedGroup) {
+      showToast("Create or select a sub-group first", "error");
+      return;
+    }
+    targetGroupNames = [selectedGroup];
+  } else if (routingMode === "targeted_agents") {
+    const selectedAgents = [...state.composerTargetAgentIds];
+    if (selectedAgents.length === 0) {
+      showToast("Select at least one target @agent", "error");
+      return;
+    }
+    channelName = selectedRoom || null;
+    targetSessionIds = selectedAgents;
+    if (selectedAgents.length === 1) {
+      recipientSessionId = selectedAgents[0];
+    }
   }
 
   const payload = {
@@ -871,6 +1471,9 @@ async function handleSendMessage(e) {
     sender_harness: "human-ui",
     channel_name: channelName,
     recipient_session_id: recipientSessionId,
+    target_session_ids: targetSessionIds,
+    target_group_names: targetGroupNames,
+    file_ids: state.stagedFiles.map((f) => f.id),
     message_type: el["composer-type"].value || "human",
     content,
     reply_to_id: state.replyToId,
@@ -885,6 +1488,8 @@ async function handleSendMessage(e) {
     const created = res?.message ?? res;
     el["composer-input"].value = "";
     el["composer-requires-ack"].checked = false;
+    state.stagedFiles = [];
+    renderStagedFiles();
     clearReply();
 
     if (created && messageMatchesActiveStream(created)) {
@@ -908,7 +1513,6 @@ function parseTranscriptLines(rawText, defaultChannel) {
 
   const messages = [];
   for (const line of lines) {
-    // Match [harness:agent] content OR [agent] content
     const bracketMatch = line.match(/^\[([^\]]+)\]\s+(.+)$/);
     if (bracketMatch) {
       const header = bracketMatch[1].trim();
@@ -930,7 +1534,6 @@ function parseTranscriptLines(rawText, defaultChannel) {
       continue;
     }
 
-    // Fallback: "agent_name: content"
     const colonMatch = line.match(/^([a-zA-Z0-9._-]{2,48}):\s+(.+)$/);
     if (colonMatch) {
       messages.push({
@@ -956,7 +1559,6 @@ function parseJsonOrJsonl(rawText) {
   }
 
   if (trimmed.startsWith("{")) {
-    // Try single JSON object first (IngestBatchRequest or single MessageSend)
     try {
       const obj = JSON.parse(trimmed);
       if (Array.isArray(obj.messages)) {
@@ -968,7 +1570,6 @@ function parseJsonOrJsonl(rawText) {
     }
   }
 
-  // JSONL: one JSON object per line
   const items = trimmed
     .split(/\r?\n/)
     .map((line) => line.trim())
@@ -1131,7 +1732,7 @@ function renderMcpSnippets() {
       },
       {
         title: "Custom GPT Actions — OpenAPI Schema URL",
-        code: `${openapiUrl}\n\n# Active Project Reference: ${projectHint}\n# Start with register_session(project_ref="${projectHint}", harness="chatgpt", name="chatgpt-planner")`,
+        code: `${openapiUrl}\n\n# Active Project Reference: ${projectHint}\n# Start with register_session(project_ref="${projectHint}", harness="chatgpt", name="chatgpt-planner", rooms=["general", "war-room"])`,
       },
     ],
   };
@@ -1173,6 +1774,13 @@ function bindEvents() {
     el.workspace.classList.add("right-collapsed");
   });
 
+  // Right rail tabs
+  document.querySelectorAll("[data-right-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      setRightTab(btn.getAttribute("data-right-tab"));
+    });
+  });
+
   // Project selection & copy chips
   el["project-select"].addEventListener("change", (e) => {
     if (e.target.value) selectProject(e.target.value);
@@ -1184,23 +1792,103 @@ function bindEvents() {
     if (state.activeProject) copyText(state.activeProject.slug, "Project slug copied");
   });
 
-  // Stream selection: All Traffic & Channels
+  // Stream selection: All Traffic & Channels (Rooms)
   el["nav-all-traffic"].addEventListener("click", async () => {
     state.stream = { mode: "all", value: null };
     renderChannels();
+    renderGroups();
     renderSessions();
     renderStreamHeader();
+    renderRoomMembersBar();
     await loadMessages();
   });
 
   el["channel-list"].addEventListener("click", async (e) => {
     const btn = e.target.closest("[data-channel]");
     if (!btn) return;
-    state.stream = { mode: "channel", value: btn.getAttribute("data-channel") };
+    const chName = btn.getAttribute("data-channel");
+    state.stream = { mode: "channel", value: chName };
+    if (el["composer-routing-mode"].value === "targeted_agents" && !el["composer-room"].value) {
+      el["composer-routing-mode"].value = "room_broadcast";
+    }
     renderChannels();
+    renderGroups();
     renderSessions();
     renderComposerTargets();
     renderStreamHeader();
+    renderRoomMembersBar();
+    await loadMessages();
+  });
+
+  // Room members bar actions (join / leave)
+  el["btn-room-join"].addEventListener("click", async () => {
+    if (!state.activeProject || state.stream.mode !== "channel" || !state.stream.value) return;
+    const sessionId = el["room-join-select"].value;
+    if (!sessionId) {
+      showToast("Select an agent session to join this room", "info");
+      return;
+    }
+    try {
+      const updatedCh = await apiFetch(
+        `/api/v1/projects/${encodeURIComponent(state.activeProject.id)}/channels/${encodeURIComponent(state.stream.value)}/join`,
+        { method: "POST", body: JSON.stringify({ session_id: sessionId }) }
+      );
+      upsertChannelState(updatedCh);
+      renderChannels();
+      renderStreamHeader();
+      renderRoomMembersBar();
+      showToast(`Added agent to #${state.stream.value}`, "success");
+    } catch (err) {
+      showToast(`Join room failed: ${err.message}`, "error");
+    }
+  });
+
+  el["room-member-chips"].addEventListener("click", async (e) => {
+    const leaveBtn = e.target.closest("[data-leave-room-session]");
+    if (!leaveBtn || !state.activeProject || state.stream.mode !== "channel") return;
+    const sessionId = leaveBtn.getAttribute("data-leave-room-session");
+    try {
+      const updatedCh = await apiFetch(
+        `/api/v1/projects/${encodeURIComponent(state.activeProject.id)}/channels/${encodeURIComponent(state.stream.value)}/leave`,
+        { method: "POST", body: JSON.stringify({ session_id: sessionId }) }
+      );
+      upsertChannelState(updatedCh);
+      renderChannels();
+      renderStreamHeader();
+      renderRoomMembersBar();
+      showToast(`Removed agent from #${state.stream.value}`, "info");
+    } catch (err) {
+      showToast(`Leave room failed: ${err.message}`, "error");
+    }
+  });
+
+  // Sub-Group clicks (filter stream + pre-select fan-out target in composer, or edit)
+  el["group-list"].addEventListener("click", async (e) => {
+    const editBtn = e.target.closest("[data-edit-group]");
+    if (editBtn) {
+      const grpName = editBtn.getAttribute("data-edit-group");
+      const grp = state.groups.find((g) => g.name === grpName);
+      if (grp) openGroupModal(grp);
+      return;
+    }
+
+    const btn = e.target.closest("[data-group]");
+    if (!btn) return;
+    const grpName = btn.getAttribute("data-group");
+    const grp = state.groups.find((g) => g.name === grpName);
+
+    state.stream = { mode: "group", value: grpName };
+    el["composer-routing-mode"].value = "fanout_group";
+    renderChannels();
+    renderGroups();
+    renderSessions();
+    renderComposerTargets();
+    if (grp?.channel_name) {
+      el["composer-room"].value = grp.channel_name;
+    }
+    el["composer-group"].value = grpName;
+    renderStreamHeader();
+    renderRoomMembersBar();
     await loadMessages();
   });
 
@@ -1216,10 +1904,14 @@ function bindEvents() {
     if (!card) return;
     const sessionId = card.getAttribute("data-session-dm");
     state.stream = { mode: "dm", value: sessionId };
+    state.composerTargetAgentIds = new Set([sessionId]);
+    el["composer-routing-mode"].value = "targeted_agents";
     renderChannels();
+    renderGroups();
     renderSessions();
     renderComposerTargets();
     renderStreamHeader();
+    renderRoomMembersBar();
     await loadMessages();
   });
 
@@ -1258,7 +1950,63 @@ function bindEvents() {
   el["filter-type"].addEventListener("change", renderMessages);
   el["btn-refresh-stream"].addEventListener("click", loadMessages);
 
-  // Composer
+  // Composer Routing & Attachments
+  el["composer-routing-mode"].addEventListener("change", () => {
+    renderComposerTargets();
+  });
+  el["btn-pick-agents"].addEventListener("click", (e) => {
+    e.stopPropagation();
+    el["composer-agents-popover"].classList.toggle("hidden");
+  });
+  el["composer-agents-popover"].addEventListener("change", (e) => {
+    const cb = e.target.closest('input[type="checkbox"]');
+    if (!cb) return;
+    if (cb.checked) state.composerTargetAgentIds.add(cb.value);
+    else state.composerTargetAgentIds.delete(cb.value);
+    updatePickAgentsButtonLabel();
+  });
+  document.addEventListener("click", (e) => {
+    if (!el["composer-agents-wrap"].contains(e.target)) {
+      el["composer-agents-popover"].classList.add("hidden");
+    }
+  });
+
+  el["btn-attach-file"].addEventListener("click", () => {
+    if (!state.activeProject) {
+      showToast("Select or create a project first", "error");
+      return;
+    }
+    el["composer-file-input"].click();
+  });
+
+  el["composer-file-input"].addEventListener("change", async (e) => {
+    const files = [...(e.target.files || [])];
+    if (files.length === 0) return;
+    const roomVal = el["composer-room"].value || null;
+    try {
+      for (const file of files) {
+        const uploaded = await uploadMultipartFile(file, roomVal);
+        if (!state.stagedFiles.some((f) => f.id === uploaded.id)) {
+          state.stagedFiles.push(uploaded);
+        }
+      }
+      renderStagedFiles();
+      showToast(`Staged ${files.length} file(s)`, "success");
+    } catch (err) {
+      showToast(`File upload failed: ${err.message}`, "error");
+    } finally {
+      el["composer-file-input"].value = "";
+    }
+  });
+
+  el["staged-files-bar"].addEventListener("click", (e) => {
+    const removeBtn = e.target.closest("[data-remove-staged]");
+    if (!removeBtn) return;
+    const fileId = removeBtn.getAttribute("data-remove-staged");
+    state.stagedFiles = state.stagedFiles.filter((f) => f.id !== fileId);
+    renderStagedFiles();
+  });
+
   el["btn-clear-reply"].addEventListener("click", clearReply);
   el["composer-form"].addEventListener("submit", handleSendMessage);
   el["composer-input"].addEventListener("keydown", (e) => {
@@ -1303,6 +2051,42 @@ function bindEvents() {
     }
   });
 
+  // Right Rail Project Files Upload & Quick Attach
+  el["btn-upload-project-file"].addEventListener("click", () => {
+    if (!state.activeProject) {
+      showToast("Select or create a project first", "error");
+      return;
+    }
+    el["project-file-input"].click();
+  });
+  el["project-file-input"].addEventListener("change", async (e) => {
+    const files = [...(e.target.files || [])];
+    if (files.length === 0) return;
+    const activeChannel = state.stream.mode === "channel" ? state.stream.value : null;
+    try {
+      for (const file of files) {
+        await uploadMultipartFile(file, activeChannel);
+      }
+      showToast(`Uploaded ${files.length} project file(s)`, "success");
+    } catch (err) {
+      showToast(`File upload failed: ${err.message}`, "error");
+    } finally {
+      el["project-file-input"].value = "";
+    }
+  });
+  el["project-file-list"].addEventListener("click", (e) => {
+    const attachBtn = e.target.closest("[data-attach-existing-file]");
+    if (!attachBtn) return;
+    const fileId = attachBtn.getAttribute("data-attach-existing-file");
+    const file = state.files.find((f) => f.id === fileId);
+    if (!file) return;
+    if (!state.stagedFiles.some((f) => f.id === file.id)) {
+      state.stagedFiles.push(file);
+      renderStagedFiles();
+    }
+    showToast(`Staged ${file.filename} in composer`, "success");
+  });
+
   // Modals close buttons
   document.querySelectorAll("[data-close]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -1335,7 +2119,7 @@ function bindEvents() {
     }
   });
 
-  // New Channel Modal
+  // New Channel / Room Modal
   el["btn-new-channel"].addEventListener("click", () => {
     if (!state.activeProject) {
       showToast("Select or create a project first", "error");
@@ -1360,12 +2144,45 @@ function bindEvents() {
       await loadChannels();
       state.stream = { mode: "channel", value: ch.name };
       renderChannels();
+      renderGroups();
       renderComposerTargets();
       renderStreamHeader();
+      renderRoomMembersBar();
       await loadMessages();
       showToast(`Created #${ch.name}`, "success");
     } catch (err) {
       showToast(`Channel creation failed: ${err.message}`, "error");
+    }
+  });
+
+  // Create / Edit Sub-Group Modal
+  el["btn-new-group"].addEventListener("click", () => openGroupModal(null));
+  el["form-group"].addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!state.activeProject) return;
+    const memberIds = [
+      ...el["group-members-checklist"].querySelectorAll('input[name="group_member_id"]:checked'),
+    ].map((cb) => cb.value);
+
+    const payload = {
+      name: el["group-name"].value.trim(),
+      description: el["group-description"].value.trim(),
+      channel_name: el["group-channel-name"].value || null,
+      member_session_ids: memberIds,
+    };
+    try {
+      const saved = await apiFetch(
+        `/api/v1/projects/${encodeURIComponent(state.activeProject.id)}/groups`,
+        { method: "PUT", body: JSON.stringify(payload) }
+      );
+      el["modal-group"].close();
+      upsertGroupState(saved);
+      renderGroups();
+      renderComposerTargets();
+      renderStreamHeader();
+      showToast(`Saved sub-group @${saved.name}`, "success");
+    } catch (err) {
+      showToast(`Sub-group save failed: ${err.message}`, "error");
     }
   });
 
@@ -1451,6 +2268,7 @@ async function init() {
   const savedOp = localStorage.getItem(STORAGE_KEYS.OPERATOR_NAME);
   if (savedOp) el["composer-operator"].value = savedOp;
 
+  setRightTab("blackboard");
   bindEvents();
   connectWebSocket();
   await loadProjects();

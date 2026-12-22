@@ -170,3 +170,151 @@ All REST endpoints are mounted under `/api/v1`:
 - `PUT /api/v1/projects/{project_ref}/artifacts` -> `Artifact`
 - `GET /api/v1/projects/{project_ref}/artifacts/{key}` -> `Artifact`
 - `WS /ws` (optional query `?project_ref=...` or receives all `HubEvent` JSON frames if omitted; also accepts client JSON `{"action": "ping"}` -> `{"event_type": "pong"}`).
+
+
+---
+
+## 4. V2 Upgrade Specification — Multi-Agent Rooms, Sub-Group Fan-Out, Targeted Routing & File Passing
+
+All V1 schemas, endpoints, and MCP tools remain 100% backward-compatible. V2 extends `agent_hub` with the following exact models, methods, REST endpoints, MCP tools, and UI features.
+
+### 4.1 Extended & New Models (`agent_hub/models.py`)
+
+- **Extended Enums / Literals**:
+  - `RoutingMode = Literal["room_broadcast", "direct", "fanout"]`
+  - `EventType` adds: `"channel.updated"`, `"group.updated"`, `"file.uploaded"`
+- **Extended `Channel` (Multi-Agent Room)**:
+  - Add `member_session_ids: list[str] = Field(default_factory=list)`
+  - Add `member_count: int = 0`
+- **Extended `SessionRegister`**:
+  - Add `rooms: list[str] = Field(default_factory=list)` (normalized via `slugify`; session auto-joins `"general"` plus any listed rooms, creating them if needed)
+- **New `RoomMembershipRequest`**:
+  - `session_id: str`
+- **New Sub-Group Models**:
+  - `GroupUpsert`:
+    - `name: str` (normalized via `slugify`, e.g. `"review-squad"`)
+    - `description: str = ""`
+    - `channel_name: str | None = None` (normalized via `slugify` if non-empty, else `None`)
+    - `member_session_ids: list[str] = Field(default_factory=list)` (deduplicated cleaned IDs)
+  - `AgentGroup`:
+    - `id: str` (`grp_<12hex>`)
+    - `project_id: str`
+    - `name: str`
+    - `description: str = ""`
+    - `channel_name: str | None = None`
+    - `member_session_ids: list[str] = Field(default_factory=list)`
+    - `member_names: list[str] = Field(default_factory=list)`
+    - `created_at: str`
+- **New File Transfer & Attachment Models**:
+  - `FileUploadRequest`:
+    - `filename: str` (sanitized basename; reject empty)
+    - `content_text: str | None = None`
+    - `content_base64: str | None = None`
+    - `mime_type: str | None = None`
+    - `description: str = ""`
+    - `channel_name: str | None = None` (normalized via `slugify` if non-empty)
+    - `uploader_session_id: str | None = None`
+    - `uploader_name: str | None = None`
+    - Validator: exactly one (or at least one) of `content_text` or `content_base64` must be provided (`content_text=""` is allowed if explicitly provided, or non-None).
+  - `ProjectFile`:
+    - `id: str` (`fil_<12hex>`)
+    - `project_id: str`
+    - `channel_name: str | None = None`
+    - `filename: str`
+    - `mime_type: str`
+    - `size_bytes: int`
+    - `sha256: str`
+    - `description: str = ""`
+    - `uploader_session_id: str | None = None`
+    - `uploader_name: str = "unknown"`
+    - `download_url: str` (`/api/v1/files/{id}/content`)
+    - `created_at: str`
+  - `FileDownloadResponse`:
+    - `file: ProjectFile`
+    - `encoding: Literal["utf-8", "base64"]`
+    - `content_text: str | None = None`
+    - `content_base64: str | None = None`
+- **Extended `MessageSend` & `Message`**:
+  - `MessageSend` adds:
+    - `target_session_ids: list[str] = Field(default_factory=list)`
+    - `target_group_names: list[str] = Field(default_factory=list)` (each normalized via `slugify`)
+    - `file_ids: list[str] = Field(default_factory=list)`
+    - Routing normalization rule in `MessageSend`:
+      - If `channel_name` was NOT explicitly provided (`not self._channel_explicit`) AND (`self.recipient_session_id` is set OR (`self.target_session_ids` and not `self.target_group_names`)): `self.channel_name = None` (private direct/multi-DM).
+      - If `channel_name` WAS explicitly provided (e.g. `channel_name="war-room"`), keep `self.channel_name = slugify(self.channel_name)` EVEN WHEN `recipient_session_id`, `target_session_ids`, or `target_group_names` are set! That enables **in-room targeted messages** and **in-room sub-group fan-out**!
+  - `Message` adds:
+    - `routing_mode: RoutingMode = "room_broadcast"`
+    - `target_session_ids: list[str] = Field(default_factory=list)`
+    - `target_names: list[str] = Field(default_factory=list)`
+    - `target_group_names: list[str] = Field(default_factory=list)`
+    - `file_ids: list[str] = Field(default_factory=list)`
+    - `attachments: list[ProjectFile] = Field(default_factory=list)`
+
+### 4.2 Routing, Membership & Storage Semantics (`storage.py` & `service.py`)
+
+- `HubStorage(db_path: str, files_dir: str = "data/files", max_file_size_bytes: int = 25 * 1024 * 1024)` (keep default values on `__init__` so existing `HubStorage(db_path)` calls in tests keep working!). Use `ALTER TABLE` migration check on existing `messages` table if opening an existing v1 SQLite database (`has_explicit_targets`, `routing_mode`, `target_group_names_json`) so existing `/data/agent_hub.db` volumes upgrade seamlessly without errors!
+- New SQLite tables:
+  - `channel_members (channel_id TEXT, project_id TEXT, session_id TEXT, joined_at TEXT, PRIMARY KEY (channel_id, session_id))`
+  - `agent_groups (id TEXT PRIMARY KEY, project_id TEXT, name TEXT, description TEXT, channel_name TEXT, created_at TEXT, UNIQUE (project_id, name))`
+  - `agent_group_members (group_id TEXT, session_id TEXT, PRIMARY KEY (group_id, session_id))`
+  - `files (id TEXT PRIMARY KEY, project_id TEXT, channel_name TEXT, filename TEXT, storage_rel_path TEXT, mime_type TEXT, size_bytes INTEGER, sha256 TEXT, description TEXT, uploader_session_id TEXT, uploader_name TEXT, created_at TEXT)`
+  - `message_targets (message_seq INTEGER, project_id TEXT, session_id TEXT, PRIMARY KEY (message_seq, session_id))` + index on `(project_id, session_id, message_seq)`
+  - `message_files (message_seq INTEGER, file_id TEXT, ord INTEGER, PRIMARY KEY (message_seq, file_id))`
+- **Target Resolution & Routing Mode on `send_message`**:
+  1. Start with ordered unique `resolved_targets`: include `payload.recipient_session_id` (if set), then `payload.target_session_ids`. Validate every explicit target session exists in `project_id` (`NotFoundError` if missing).
+  2. For each `group_name` in `payload.target_group_names`: look up group `(project_id, group_name)` (`NotFoundError` if group doesn't exist), and add all its `member_session_ids` to `resolved_targets`.
+  3. Determine `has_explicit_targets = bool(resolved_targets or payload.target_group_names)`:
+     - If `not has_explicit_targets`: `routing_mode = "room_broadcast"`
+     - Else if `not payload.target_group_names and len(resolved_targets) == 1`: `routing_mode = "direct"`, and ensure `recipient_session_id = resolved_targets[0]`
+     - Else: `routing_mode = "fanout"`
+  4. Validate all `payload.file_ids` exist in `project_id` (`NotFoundError` if missing) and link in `message_files`.
+  5. If `sender_session_id` and `channel_name` are both set, ensure `sender_session_id` is in `channel_members` for that channel.
+- **Exact Inbox & Unread Filtering (`fetch_inbox`, unread count, `wait_for_messages`)**:
+  A message `m` in `session.project_id` with `m.seq > since_seq` and `(m.sender_session_id IS NULL OR m.sender_session_id != session.id)` is delivered to `session.id` IFF:
+  - `(m.has_explicit_targets = 1 AND EXISTS (SELECT 1 FROM message_targets mt WHERE mt.message_seq = m.seq AND mt.session_id = session.id))`
+  - `OR (m.has_explicit_targets = 0 AND (m.channel_name = 'general' OR EXISTS (SELECT 1 FROM channels c JOIN channel_members cm ON cm.channel_id = c.id WHERE c.project_id = m.project_id AND c.name = m.channel_name AND cm.session_id = session.id)))`
+  - Note: in `wait_for_messages`, only wake up & return when `fetch_inbox` returns at least 1 message matching this session (if a broker `message.created` event fires for *other* targets in the project, `fetch_inbox` will return empty and `wait_for_messages` continues waiting up to remaining `timeout_seconds`!).
+- **New `HubService` Methods**:
+  - `join_room(project_ref: str, channel_name: str, session_id: str) -> Channel`
+  - `leave_room(project_ref: str, channel_name: str, session_id: str) -> Channel`
+  - `list_room_members(project_ref: str, channel_name: str) -> list[AgentSession]`
+  - `upsert_group(project_ref: str, payload: GroupUpsert) -> AgentGroup`
+  - `list_groups(project_ref: str, channel_name: str | None = None) -> list[AgentGroup]`
+  - `get_group(project_ref: str, group_ref: str) -> AgentGroup`
+  - `upload_file(project_ref: str, payload: FileUploadRequest) -> ProjectFile`
+  - `upload_file_bytes(project_ref: str, filename: str, data: bytes, mime_type: str | None = None, description: str = "", channel_name: str | None = None, uploader_session_id: str | None = None, uploader_name: str | None = None) -> ProjectFile`
+  - `list_files(project_ref: str, channel_name: str | None = None) -> list[ProjectFile]`
+  - `get_file(file_id: str) -> tuple[ProjectFile, Path]`
+  - `download_file(file_id: str, force_base64: bool = False) -> FileDownloadResponse`
+
+### 4.3 New REST Endpoints (`agent_hub/api.py`)
+
+- **Rooms / Membership**:
+  - `POST /api/v1/projects/{project_ref}/channels/{channel_name}/join` (`RoomMembershipRequest` -> `Channel`)
+  - `POST /api/v1/projects/{project_ref}/channels/{channel_name}/leave` (`RoomMembershipRequest` -> `Channel`)
+  - `GET /api/v1/projects/{project_ref}/channels/{channel_name}/members` -> `list[AgentSession]`
+- **Sub-Groups**:
+  - `GET /api/v1/projects/{project_ref}/groups?channel_name=...` -> `list[AgentGroup]`
+  - `PUT /api/v1/projects/{project_ref}/groups` (`GroupUpsert` -> `AgentGroup`)
+  - `GET /api/v1/projects/{project_ref}/groups/{group_ref}` -> `AgentGroup`
+- **Files**:
+  - `POST /api/v1/projects/{project_ref}/files` (`FileUploadRequest` -> `ProjectFile`, 201)
+  - `POST /api/v1/projects/{project_ref}/files/multipart` (`UploadFile` `file` + `Form` fields `description=""`, `channel_name=None`, `uploader_session_id=None`, `uploader_name=None` -> `ProjectFile`, 201)
+  - `GET /api/v1/projects/{project_ref}/files?channel_name=...` -> `list[ProjectFile]`
+  - `GET /api/v1/files/{file_id}` -> `ProjectFile`
+  - `GET /api/v1/files/{file_id}/download?force_base64=false` -> `FileDownloadResponse`
+  - `GET /api/v1/files/{file_id}/content` -> Raw file bytes (`FileResponse`) with `Content-Type` and `Content-Disposition` (also accept `?api_key=` query param on `/content` so browser `<a href>` / `<img src>` links work even when `HUB_API_KEY` is enabled!)
+
+### 4.4 Extended & New MCP Tools (`agent_hub/mcp_server.py` & `agent_hub/stdio_bridge.py`)
+
+- Update `register_session` tool to accept optional `rooms: list[str] | None = None`.
+- Update `send_message` tool to accept optional `target_session_ids: list[str] | None = None`, `target_group_names: list[str] | None = None`, and `file_ids: list[str] | None = None`.
+- Add new MCP tools (on BOTH `mcp_server.py` and `stdio_bridge.py` with full parity):
+  1. `join_room(project_ref, channel_name, session_id)`
+  2. `leave_room(project_ref, channel_name, session_id)`
+  3. `list_room_members(project_ref, channel_name)`
+  4. `upsert_group(project_ref, name, member_session_ids, description="", channel_name=None)`
+  5. `list_groups(project_ref, channel_name=None)`
+  6. `upload_file(project_ref, filename, content_text=None, content_base64=None, mime_type=None, description="", channel_name=None, uploader_session_id=None, uploader_name=None)`
+  7. `download_file(file_id, force_base64=False)`
+  8. `list_files(project_ref, channel_name=None)`

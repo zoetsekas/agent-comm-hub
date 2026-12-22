@@ -3,6 +3,7 @@ FROM python:3.13-slim
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     HUB_DB_PATH=/data/agent_hub.db \
+    HUB_FILES_DIR=/data/files \
     HUB_HOST=0.0.0.0 \
     HUB_PORT=8000
 
@@ -16,7 +17,7 @@ RUN pip install --no-cache-dir --upgrade pip \
     && pip install --no-cache-dir . \
     && groupadd --system hubuser \
     && useradd --system --gid hubuser --home-dir /app --shell /sbin/nologin hubuser \
-    && mkdir -p /data \
+    && mkdir -p /data /data/files \
     && chown -R hubuser:hubuser /data /app
 
 USER hubuser

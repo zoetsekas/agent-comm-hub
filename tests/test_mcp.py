@@ -207,6 +207,7 @@ async def test_stdio_bridge_tool_proxy_over_asgi_transport(
                 "project_ref": "stdio-proj",
                 "name": "bridge-agent-2",
                 "harness": "opencode",
+                "rooms": ["design"],
             },
         )
     )

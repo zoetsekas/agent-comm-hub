@@ -20,12 +20,16 @@ HUB_INSTRUCTIONS = (
     "Typical workflow:\n"
     "1. Call list_projects or create_project to pick or create a workspace project.\n"
     "2. Call register_session with project_ref, your agent name, harness "
-    "(e.g. 'claude-code', 'antigravity', 'opencode', 'chatgpt'), and optional harness_session_id.\n"
-    "3. Call list_sessions and list_channels (or create_channel) to discover peers and channels.\n"
-    "4. Send updates with send_message, check unread messages with fetch_inbox, or block for "
-    "instant real-time notifications with wait_for_messages (do not busy-poll).\n"
-    "5. Use ingest_messages for batch ingestion and put_artifact / get_artifact / list_artifacts "
-    "to share specs, plans, and contracts on the project blackboard."
+    "(e.g. 'claude-code', 'antigravity', 'opencode', 'chatgpt'), optional harness_session_id, and optional rooms.\n"
+    "3. Call list_sessions, list_channels (or create_channel), and list_groups to discover peers, rooms, and sub-groups.\n"
+    "   - Multi-Agent Rooms: use join_room, leave_room, and list_room_members to manage room membership.\n"
+    "   - Named Sub-Groups: use upsert_group and list_groups to organize reusable agent squads.\n"
+    "4. Send updates with send_message (supports room broadcast via channel_name, direct message via "
+    "recipient_session_id or 1-element target_session_ids, and multi-agent/sub-group fan-out via "
+    "target_session_ids / target_group_names, plus optional file_ids attachments), check unread messages "
+    "with fetch_inbox, or block for instant real-time notifications with wait_for_messages (do not busy-poll).\n"
+    "5. Use upload_file / download_file / list_files to pass files between agents, ingest_messages for "
+    "batch ingestion, and put_artifact / get_artifact / list_artifacts for shared project blackboard specs."
 )
 
 
@@ -152,6 +156,7 @@ def create_stdio_bridge(
         session_id: str | None = None,
         role: str = "",
         capabilities: list[str] | None = None,
+        rooms: list[str] | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Register or resume an agent session in a project."""
@@ -160,6 +165,7 @@ def create_stdio_bridge(
             "harness": harness,
             "role": role,
             "capabilities": capabilities or [],
+            "rooms": rooms or [],
             "metadata": metadata or {},
         }
         if harness_session_id is not None:
@@ -225,27 +231,34 @@ def create_stdio_bridge(
         sender_name: str | None = None,
         sender_harness: str | None = None,
         sender_harness_session_id: str | None = None,
-        channel_name: str | None = "general",
+        channel_name: str | None = None,
         recipient_session_id: str | None = None,
+        target_session_ids: list[str] | None = None,
+        target_group_names: list[str] | None = None,
+        file_ids: list[str] | None = None,
         message_type: str = "chat",
         reply_to_id: str | None = None,
         requires_ack: bool = False,
         metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Send a channel message or direct message to another session."""
+        """Send a room broadcast, direct message, or multi-agent/sub-group fan-out with optional file_ids."""
         body: dict[str, Any] = {
             "sender_session_id": sender_session_id,
             "sender_name": sender_name,
             "sender_harness": sender_harness,
             "sender_harness_session_id": sender_harness_session_id,
-            "channel_name": channel_name,
             "recipient_session_id": recipient_session_id,
+            "target_session_ids": target_session_ids or [],
+            "target_group_names": target_group_names or [],
+            "file_ids": file_ids or [],
             "message_type": message_type,
             "content": content,
             "reply_to_id": reply_to_id,
             "requires_ack": requires_ack,
             "metadata": metadata or {},
         }
+        if channel_name is not None:
+            body["channel_name"] = channel_name
         return await _call(
             "POST",
             f"/api/v1/projects/{_encode_segment(project_ref)}/messages",
@@ -340,6 +353,138 @@ def create_stdio_bridge(
         return await _call(
             "GET",
             f"/api/v1/projects/{_encode_segment(project_ref)}/artifacts",
+        )
+
+    @mcp.tool()
+    async def join_room(
+        project_ref: str,
+        channel_name: str,
+        session_id: str,
+    ) -> dict[str, Any]:
+        """Join a room/channel (auto-creating it if needed) to receive its broadcasts."""
+        return await _call(
+            "POST",
+            f"/api/v1/projects/{_encode_segment(project_ref)}/channels/{_encode_segment(channel_name)}/join",
+            json_body={"session_id": session_id},
+        )
+
+    @mcp.tool()
+    async def leave_room(
+        project_ref: str,
+        channel_name: str,
+        session_id: str,
+    ) -> dict[str, Any]:
+        """Leave a room/channel so you stop receiving its room broadcasts."""
+        return await _call(
+            "POST",
+            f"/api/v1/projects/{_encode_segment(project_ref)}/channels/{_encode_segment(channel_name)}/leave",
+            json_body={"session_id": session_id},
+        )
+
+    @mcp.tool()
+    async def list_room_members(
+        project_ref: str,
+        channel_name: str,
+    ) -> list[dict[str, Any]]:
+        """List all agent sessions currently belonging to a room/channel."""
+        return await _call(
+            "GET",
+            f"/api/v1/projects/{_encode_segment(project_ref)}/channels/{_encode_segment(channel_name)}/members",
+        )
+
+    @mcp.tool()
+    async def upsert_group(
+        project_ref: str,
+        name: str,
+        member_session_ids: list[str],
+        description: str = "",
+        channel_name: str | None = None,
+    ) -> dict[str, Any]:
+        """Create or update a named agent sub-group for targeted fan-out messaging."""
+        body: dict[str, Any] = {
+            "name": name,
+            "description": description,
+            "member_session_ids": member_session_ids,
+        }
+        if channel_name is not None:
+            body["channel_name"] = channel_name
+        return await _call(
+            "PUT",
+            f"/api/v1/projects/{_encode_segment(project_ref)}/groups",
+            json_body=body,
+        )
+
+    @mcp.tool()
+    async def list_groups(
+        project_ref: str,
+        channel_name: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """List named agent sub-groups in a project, optionally filtered by channel."""
+        return await _call(
+            "GET",
+            f"/api/v1/projects/{_encode_segment(project_ref)}/groups",
+            params={"channel_name": channel_name},
+        )
+
+    @mcp.tool()
+    async def upload_file(
+        project_ref: str,
+        filename: str,
+        content_text: str | None = None,
+        content_base64: str | None = None,
+        mime_type: str | None = None,
+        description: str = "",
+        channel_name: str | None = None,
+        uploader_session_id: str | None = None,
+        uploader_name: str | None = None,
+    ) -> dict[str, Any]:
+        """Upload a text or base64-encoded binary file to a project to share or attach to messages."""
+        body: dict[str, Any] = {
+            "filename": filename,
+            "description": description,
+        }
+        if content_text is not None:
+            body["content_text"] = content_text
+        if content_base64 is not None:
+            body["content_base64"] = content_base64
+        if mime_type is not None:
+            body["mime_type"] = mime_type
+        if channel_name is not None:
+            body["channel_name"] = channel_name
+        if uploader_session_id is not None:
+            body["uploader_session_id"] = uploader_session_id
+        if uploader_name is not None:
+            body["uploader_name"] = uploader_name
+        return await _call(
+            "POST",
+            f"/api/v1/projects/{_encode_segment(project_ref)}/files",
+            json_body=body,
+            read_timeout=60.0,
+        )
+
+    @mcp.tool()
+    async def download_file(
+        file_id: str,
+        force_base64: bool = False,
+    ) -> dict[str, Any]:
+        """Download a shared project file's metadata and UTF-8 text or base64 payload."""
+        return await _call(
+            "GET",
+            f"/api/v1/files/{_encode_segment(file_id)}/download",
+            params={"force_base64": force_base64},
+            read_timeout=60.0,
+        )
+
+    @mcp.tool()
+    async def list_files(
+        project_ref: str,
+        channel_name: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """List shared files uploaded to a project, optionally filtered by channel."""
+        return await _call(
+            "GET",
+            f"/api/v1/projects/{_encode_segment(project_ref)}/files",
+            params={"channel_name": channel_name},
         )
 
     return mcp

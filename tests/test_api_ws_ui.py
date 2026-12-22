@@ -38,6 +38,7 @@ async def test_rest_end_to_end_workflow(api_client: httpx.AsyncClient) -> None:
             "harness": "claude-code",
             "harness_session_id": "cc-rest-1",
             "role": "Backend",
+            "rooms": ["transcripts"],
         },
     )
     assert s1_resp.status_code == 201
@@ -203,6 +204,7 @@ def test_websocket_live_events_and_ping_pong(tmp_path) -> None:
     app = create_app(
         HubSettings(
             db_path=str(tmp_path / "ws_test.db"),
+            files_dir=str(tmp_path / "ws_files"),
             log_level="WARNING",
         )
     )
@@ -257,6 +259,7 @@ def test_websocket_api_key_enforcement(tmp_path) -> None:
     app: FastAPI = create_app(
         HubSettings(
             db_path=str(tmp_path / "ws_auth.db"),
+            files_dir=str(tmp_path / "ws_auth_files"),
             api_key="ws-secret",
             log_level="WARNING",
         )
