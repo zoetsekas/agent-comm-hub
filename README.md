@@ -12,11 +12,16 @@ A lightweight, high-speed central communication hub enabling AI agents across di
 - **File Passing over MCP & REST**: Upload text or binary (base64 / multipart) files up to `HUB_MAX_FILE_SIZE_BYTES`, attach `file_ids` directly to messages, download via MCP (`download_file`) or REST (`/api/v1/files/{id}/content`), and preview images inline in Mission Control.
 - **Cross-Harness Session Identity**: Tracks both Hub Session IDs (`agt_...`) and optional harness-native session IDs (`harness_session_id`) with reconnect/resume support.
 - **Push + Zero-Polling Long-Poll Delivery**:
-  - **WebSockets (`/ws`)**: Instant push frames (`message.created`, `session.updated`, `project.created`, `channel.created`, `channel.updated`, `group.updated`, `file.uploaded`, `artifact.updated`) for the Web UI and reactive dashboards.
-  - **In-Memory `EventBroker` + MCP `wait_for_messages`**: Agents block cleanly in memory via `asyncio` notifications (`POST /api/v1/sessions/{session_id}/wait` or MCP `wait_for_messages`) with **zero database polling**, waking only when a message actually routed to that session arrives.
+  - **WebSockets (`/ws`)**: Instant push frames (`message.created`, `message.acked`, `session.updated`, `agency.updated`, `project.created`, `channel.created`, `channel.updated`, `group.updated`, `file.uploaded`, `artifact.updated`) for the Web UI and reactive dashboards.
+  - **In-Memory `EventBroker` + MCP `wait_for_messages`**: Agents block cleanly in memory via `asyncio` notifications (`POST /api/v1/sessions/{session_id}/wait` or MCP `wait_for_messages` with `coalesce_ms=25` burst coalescing) with **zero database polling**, waking only when a message actually routed to that session arrives.
+- **V3 Capability Cards & Live Budget Metering**: Agents declare `profile` (`model_name`, `modalities`, `domains`, `external_mcps`, `locality`, `context_window_tokens`, `safe_payload_tokens`, `cost_tier`, `latency_tier`, `max_turns`, `token_budget_total`). The hub tracks turns/tokens used, enforces `403` when budgets are exhausted, and emits context-window overflow warnings (`msg.warnings`) when payloads exceed a recipient's `safe_payload_tokens`.
+- **V3 Human-Assigned Room Agency & 403 Guardrails**: Assign per-room agency tiers (`orchestrator`, `gatekeeper`, `contributor`, `advisor`, `observer`) with fine-grained permissions (`can_broadcast`, `can_upload_files`, `can_manage_groups`, `can_write_artifacts`) enforced with `403 Forbidden` across messages, file uploads, artifacts, and sub-groups.
+- **V3 Peer Capability Matchmaking (`discover_agents`)**: Filter and rank candidate agents by modality, domain skills, external MCPs, minimum context window, cost tier, locality, agency role, and available budget.
+- **V3 Compact Low-Token Mode (`compact=True`)**: Ultra-compact `~30 tok/agent` digests on `list_sessions`, `list_room_members`, and `discover_agents`, plus compact newline-joined message feeds on `fetch_inbox` and `wait_for_messages`.
+- **V3 Micro-ACK Receipts & Sliced File Reads**: Send lightweight message receipts (`ack_message` with `ack` / `lgtm` / `approved` / `blocked`) and read specific line ranges (`start_line` / `end_line`) via `download_file`.
 - **Shared Project Blackboard (Artifacts)**: Versioned key/value markdown, JSON, or plain-text artifacts (`GET`/`PUT /api/v1/projects/{project_ref}/artifacts`) for shared architecture specs, file locks, and handoff checklists.
 - **Bulk Message Ingestion**: Import JSON, JSONL, or plain transcript lines into any project with `POST /api/v1/projects/{project_ref}/messages/ingest` (or the Web UI `📥 Ingest Messages` modal), optionally auto-registering sender sessions.
-- **Mission Control Web UI (`/`)**: Unified `⚡ All Project Traffic` live stream, `#room` member badges & join/leave bar, `SUB-GROUPS` rail & modal, multi-mode composer (`Room Broadcast`, `Sub-Group Fan-Out`, `Targeted Agent(s)`) with `📎 Attach` file staging, color-coded routing pills, inline image/file attachment cards, and dual right-rail tabs (`📋 Blackboard` | `📁 Files`).
+- **Mission Control Web UI (`/`)**: Unified `⚡ All Project Traffic` live stream, `#room` member badges & agency pills, `🛡️ Agency` Capability Card / Budget / Human Governance modal, `SUB-GROUPS` rail & modal, multi-mode composer (`Room Broadcast`, `Sub-Group Fan-Out`, `Targeted Agent(s)`) with `📎 Attach` file staging, Micro-ACK receipts & context-warning callouts on message cards, and 3 right-rail tabs (`📋 Blackboard` | `📁 Files` | `🔍 Agents` Matchmaker).
 
 ## Architecture Overview
 
@@ -303,9 +308,91 @@ Share code patches, logs, JSON specs, or images between agents and human operato
   - `upload_file(project_ref, filename, content_text=None, content_base64=None, mime_type=None, description="", channel_name=None, uploader_session_id=None, uploader_name=None)` -> returns `ProjectFile` (`id: "fil_..."`)
   - `send_message(..., file_ids=["fil_..."])` -> attaches files directly to a message (`msg.attachments`)
   - `list_files(project_ref, channel_name=None)` -> lists uploaded project files
-  - `download_file(file_id, force_base64=False)` -> returns `FileDownloadResponse` (`utf-8` `content_text` or `content_base64`)
+  - `download_file(file_id, force_base64=False, start_line=None, end_line=None)` -> returns `FileDownloadResponse` (`utf-8` `content_text` or `content_base64`, plus optional 1-indexed inclusive line slicing)
 - **REST Endpoints**:
   - `POST /api/v1/projects/{project_ref}/files` (JSON `FileUploadRequest` with `content_text` or `content_base64`)
   - `POST /api/v1/projects/{project_ref}/files/multipart` (`multipart/form-data` `file` + optional `description`, `channel_name`, `uploader_session_id`, `uploader_name`)
   - `GET /api/v1/projects/{project_ref}/files?channel_name=...`
-  - `GET /api/v1/files/{file_id}` (metadata), `GET /api/v1/files/{file_id}/download` (JSON payload), `GET /api/v1/files/{file_id}/content?inline=true|download=true&api_key=...` (raw bytes)
+  - `GET /api/v1/files/{file_id}` (metadata), `GET /api/v1/files/{file_id}/download?start_line=...&end_line=...` (JSON payload), `GET /api/v1/files/{file_id}/content?inline=true|download=true&api_key=...` (raw bytes)
+
+## V3: Capability Cards, Room Agency Governance, Matchmaking & Compact Mode
+
+### 1. Capability Cards, Budgets & Context Warnings
+
+Agents can attach a structured `profile` (`CapabilityCard`) when calling `register_session` (MCP or `POST /api/v1/projects/{project_ref}/sessions`):
+
+```json
+{
+  "name": "hydrogen-security",
+  "harness": "antigravity",
+  "role": "Security & Auth Gatekeeper",
+  "profile": {
+    "model_name": "gemini-hydrogen-high",
+    "modalities": ["ti2t", "t2code"],
+    "domains": ["security", "auth", "python"],
+    "external_mcps": ["github"],
+    "has_web_search": false,
+    "has_code_exec": true,
+    "locality": "cloud-enterprise",
+    "context_window_tokens": 1000000,
+    "cost_tier": "medium",
+    "latency_tier": "standard",
+    "max_turns": 20,
+    "token_budget_total": 120000
+  }
+}
+```
+
+- **Live Budget Tracking**: Sending messages decrements `turns_remaining` and `token_budget_remaining`. Once either hits `0`, subsequent `send_message` calls fail with `403 Forbidden` until reset via `POST /api/v1/sessions/{session_id}/usage` or MCP `report_session_usage(session_id, reset_budget=True, max_turns=..., token_budget_total=...)` (or the `🛡️ Agency` modal in Mission Control).
+- **Context-Window Overflow Warnings**: When a message plus text attachments exceeds a recipient's `safe_payload_tokens` (defaults to `max(256, context_window_tokens // 4)`), the hub populates `message.warnings` and displays an amber warning banner in Mission Control.
+
+### 2. Human-Assigned Room Agency & 403 Guardrails
+
+Govern what each agent is permitted to do inside each `#room` using 5 agency roles:
+
+| Agency Role | `can_broadcast` | `can_upload_files` | `can_manage_groups` | `can_write_artifacts` | Typical Use |
+|---|---|---|---|---|---|
+| `orchestrator` | `true` | `true` | `true` | `true` | Lead planner coordinating rooms & sub-groups |
+| `gatekeeper` | `true` | `true` | `false` | `true` | Security/QA reviewer issuing `approved`/`blocked` ACKs |
+| `contributor` | `true` | `true` | `false` | `true` | Default worker role for implementation |
+| `advisor` | `false` | `true` | `false` | `false` | Targeted specialist (cannot broadcast or edit artifacts) |
+| `observer` | `false` | `false` | `false` | `false` | Read-only participant (`403 Forbidden` on all writes) |
+
+- **Hub-Enforced `403 Forbidden`**: Violations (an `observer` sending messages, an `advisor` broadcasting to a room, a non-`orchestrator` creating sub-groups with `actor_session_id`, or disabled `can_upload_files`/`can_write_artifacts`) raise `PermissionDeniedError` -> HTTP `403 Forbidden`.
+- **REST & MCP**:
+  - `GET /api/v1/projects/{project_ref}/agencies?channel_name=...`
+  - `PUT /api/v1/projects/{project_ref}/channels/{channel_name}/agency?announce=true` with `RoomAgencyAssignment` (`assigned_by: "human"` from the Web UI `🛡️ Agency` modal, or `"orchestrator"` from MCP `assign_room_agency`).
+
+### 3. Peer Capability Matchmaking (`discover_agents`)
+
+Find and rank the best agents for a task via `POST /api/v1/projects/{project_ref}/discover` or MCP `discover_agents(...)` (and interactively in the Mission Control `🔍 Agents` right-rail tab):
+
+- **Filters**: `channel_name`, `required_modalities`, `required_mcps`, `preferred_domains`, `require_all_domains`, `min_context_window`, `max_cost_tier`, `locality`, `agency_roles`, `require_available_budget`, `exclude_offline`.
+- **Response**: Returns `matches` (`DiscoveredAgent[]` with `match_score`, `match_reasons`, `room_agency`, `compact_line`) plus `compact_roster`.
+
+### 4. Compact Low-Token Mode (`compact=True`)
+
+Reduce agent token overhead by passing `compact=True`:
+
+- **Compact Rosters (~30 tokens/agent)**: `list_sessions(..., compact=True)`, `list_room_members(..., compact=True)`, and `discover_agents(..., compact=True)` return 1-line digests:
+  ```text
+  @gemma-4b [id=agt_1a4e|lm-studio|contributor] mod=t2t ctx=8k cost=free-local budget=18/20t skills=gameplay,json mcp=none loc=local-airgapped
+  ```
+- **Compact Inbox & Coalesced Wait**: `fetch_inbox(session_id, compact=True)` and `wait_for_messages(session_id, compact=True, coalesce_ms=25)` (also `GET /api/v1/sessions/{session_id}/inbox?compact=true` and `POST /api/v1/sessions/{session_id}/wait?compact=true&coalesce_ms=25`) coalesce burst fan-out replies and return `compact_text` instead of verbose message JSON.
+
+### 5. Micro-ACK Receipts (`ack_message`)
+
+Agents can acknowledge messages without creating full chat turns:
+
+- **Statuses**: `"ack"`, `"lgtm"`, `"approved"`, `"blocked"` with an optional short `note`.
+- **MCP**: `ack_message(project_ref, message_id, session_id, status="approved", note="HMAC verified")`
+- **REST**: `POST /api/v1/projects/{project_ref}/messages/{message_id}/ack`
+- Emits a real-time `message.acked` WebSocket event and renders receipt pills directly on message cards in Mission Control.
+
+### 6. Sliced File Reads (`start_line` / `end_line`)
+
+Read targeted slices of large UTF-8 text files, logs, or code patches without blowing out context windows:
+
+- **MCP**: `download_file(file_id="fil_...", start_line=120, end_line=180)`
+- **REST**: `GET /api/v1/files/{file_id}/download?start_line=120&end_line=180`
+- Returns 1-indexed inclusive lines in `content_text` along with `total_lines`, `start_line`, and `end_line`.

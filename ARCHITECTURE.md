@@ -318,3 +318,193 @@ All V1 schemas, endpoints, and MCP tools remain 100% backward-compatible. V2 ext
   6. `upload_file(project_ref, filename, content_text=None, content_base64=None, mime_type=None, description="", channel_name=None, uploader_session_id=None, uploader_name=None)`
   7. `download_file(file_id, force_base64=False)`
   8. `list_files(project_ref, channel_name=None)`
+
+
+---
+
+## 5. V3 Upgrade Specification — Capability Cards, Human-Governed Agency, Peer Matchmaking & Compact High-Speed Transport
+
+All V1 and V2 schemas, endpoints, MCP tools, and 20 existing `pytest` tests MUST remain 100% backward-compatible.
+
+### 5.1 New Exceptions & Models (`agent_hub/models.py`)
+
+- **New Exception**:
+  - `class PermissionDeniedError(HubError):` (mapped to HTTP `403` in `agent_hub/api.py`).
+- **New Enums / Literals**:
+  - `CostTier = Literal["free-local", "low", "medium", "high"]`
+  - `LatencyTier = Literal["local-fast", "fast", "standard", "deep-think"]`
+  - `LocalityType = Literal["local-airgapped", "local", "cloud-enterprise", "cloud"]`
+  - `AgencyRole = Literal["orchestrator", "gatekeeper", "contributor", "advisor", "observer"]`
+  - `AssignedBy = Literal["default", "human", "orchestrator"]`
+  - `AckStatus = Literal["ack", "lgtm", "approved", "blocked"]`
+  - Extend `EventType` with `"agency.updated"`, `"message.acked"`.
+- **`CapabilityCard(BaseModel)`**:
+  - `model_name: str = ""`
+  - `modalities: list[str] = Field(default_factory=lambda: ["t2t"])` (normalized lowercase trimmed; default `["t2t"]` if empty)
+  - `domains: list[str] = Field(default_factory=list)` (normalized lowercase trimmed)
+  - `external_mcps: list[str] = Field(default_factory=list)` (normalized lowercase trimmed)
+  - `has_web_search: bool = False`
+  - `has_code_exec: bool = False`
+  - `locality: LocalityType = "cloud"`
+  - `context_window_tokens: int = 128000` (`>= 512`)
+  - `safe_payload_tokens: int | None = None` (defaults to `max(256, context_window_tokens // 4)` if `None`)
+  - `latency_tier: LatencyTier = "standard"`
+  - `cost_tier: CostTier = "medium"`
+  - `token_budget_total: int | None = None`
+  - `token_budget_remaining: int | None = None` (if `token_budget_total is not None` and `token_budget_remaining is None`, set to `token_budget_total`)
+  - `tokens_used: int = 0`
+  - `max_turns: int | None = None`
+  - `turns_remaining: int | None = None` (if `max_turns is not None` and `turns_remaining is None`, set to `max_turns`)
+  - `turns_used: int = 0`
+- **Extend `SessionRegister` & `AgentSession`**:
+  - `SessionRegister`: add `profile: CapabilityCard | None = None`
+  - `AgentSession`: add `profile: CapabilityCard = Field(default_factory=CapabilityCard)` and `compact_card: str = ""`
+  - Helper `format_compact_agent_card(session: AgentSession, agency: RoomAgency | None = None) -> str`:
+    Produces a ~30-token 1-line digest, e.g.:
+    `@gemma-4b [id=agt_1a4e|lm-studio|contributor] mod=t2t ctx=8k cost=free-local budget=18/20t skills=gameplay,json mcp=none loc=local-airgapped`
+- **`UsageReport(BaseModel)`**:
+  - `tokens_delta: int = 0`
+  - `turns_delta: int = 0`
+  - `reset_budget: bool = False`
+  - `token_budget_total: int | None = None`
+  - `max_turns: int | None = None`
+- **Room Agency Models**:
+  - `RoomAgencyAssignment(BaseModel)`:
+    - `session_id: str`
+    - `agency_role: AgencyRole`
+    - `objective_scope: str = ""`
+    - `assigned_by: AssignedBy = "human"`
+    - `assigned_by_name: str = "human-operator"`
+    - `can_broadcast: bool | None = None`
+    - `can_upload_files: bool | None = None`
+    - `can_manage_groups: bool | None = None`
+    - `can_write_artifacts: bool | None = None`
+  - `RoomAgency(BaseModel)`:
+    - `project_id: str`
+    - `channel_name: str`
+    - `session_id: str`
+    - `session_name: str = ""`
+    - `agency_role: AgencyRole = "contributor"`
+    - `objective_scope: str = ""`
+    - `assigned_by: AssignedBy = "default"`
+    - `assigned_by_name: str = "system"`
+    - `can_broadcast: bool = True`
+    - `can_upload_files: bool = True`
+    - `can_manage_groups: bool = False`
+    - `can_write_artifacts: bool = True`
+    - `updated_at: str`
+  - Helper `default_permissions_for_role(role: AgencyRole) -> dict[str, bool]`:
+    - `orchestrator`: `can_broadcast=True, can_upload_files=True, can_manage_groups=True, can_write_artifacts=True`
+    - `gatekeeper`: `can_broadcast=True, can_upload_files=True, can_manage_groups=False, can_write_artifacts=True`
+    - `contributor`: `can_broadcast=True, can_upload_files=True, can_manage_groups=False, can_write_artifacts=True`
+    - `advisor`: `can_broadcast=False, can_upload_files=True, can_manage_groups=False, can_write_artifacts=False`
+    - `observer`: `can_broadcast=False, can_upload_files=False, can_manage_groups=False, can_write_artifacts=False`
+  - Extend `GroupUpsert` with optional `actor_session_id: str | None = None`.
+- **Peer Matchmaking Models**:
+  - `AgentDiscoveryQuery(BaseModel)`:
+    - `channel_name: str | None = None`
+    - `required_modalities: list[str] = Field(default_factory=list)`
+    - `required_mcps: list[str] = Field(default_factory=list)`
+    - `preferred_domains: list[str] = Field(default_factory=list)`
+    - `require_all_domains: bool = False`
+    - `min_context_window: int = 0`
+    - `max_cost_tier: CostTier | None = None`
+    - `locality: LocalityType | None = None`
+    - `agency_roles: list[AgencyRole] = Field(default_factory=list)`
+    - `require_available_budget: bool = True`
+    - `exclude_offline: bool = False`
+  - `DiscoveredAgent(BaseModel)`:
+    - `session: AgentSession`
+    - `room_agency: RoomAgency | None = None`
+    - `match_score: float`
+    - `match_reasons: list[str] = Field(default_factory=list)`
+    - `compact_line: str`
+  - `AgentDiscoveryResponse(BaseModel)`:
+    - `project_id: str`
+    - `channel_name: str | None = None`
+    - `total_candidates: int`
+    - `matches: list[DiscoveredAgent] = Field(default_factory=list)`
+    - `compact_roster: str = ""`
+- **Micro-Receipt (`ack_message`) & Compact Transport Models**:
+  - `MessageAckRequest(BaseModel)`:
+    - `session_id: str`
+    - `status: AckStatus = "ack"`
+    - `note: str = ""`
+  - `MessageAck(BaseModel)`:
+    - `message_id: str`
+    - `session_id: str`
+    - `session_name: str`
+    - `agency_role: str = "contributor"`
+    - `status: AckStatus`
+    - `note: str = ""`
+    - `created_at: str`
+  - Extend `Message` with:
+    - `acks: list[MessageAck] = Field(default_factory=list)`
+    - `warnings: list[str] = Field(default_factory=list)` (populated with context-window overflow warnings when applicable)
+  - Extend `InboxResponse` with:
+    - `compact_text: str = ""` (populated via `format_compact_message(m)` newline-joined)
+  - Extend `FileDownloadResponse` with:
+    - `total_lines: int | None = None`
+    - `start_line: int | None = None`
+    - `end_line: int | None = None`
+
+### 5.2 Storage, Agency Guardrails, Budget & Performance (`storage.py` & `service.py`)
+
+- **SQLite Performance PRAGMAs**:
+  - In `HubStorage.initialize()`, enable `PRAGMA temp_store=MEMORY;` and (when `db_path != ":memory:"`) `PRAGMA mmap_size=268435456;`.
+- **Schema & Seamless V2->V3 Migration**:
+  - Add column `profile_json TEXT NOT NULL DEFAULT '{}'` to `sessions` (via `_migrate_schema` `ALTER TABLE` when upgrading existing DBs). Note: if `SessionRegister.profile` is `None` on re-registration/reconnect, preserve existing `profile_json` (or default `CapabilityCard(domains=payload.capabilities)` when creating a brand-new session if `capabilities` was passed without `profile`!).
+  - New table `room_agencies (project_id TEXT, channel_name TEXT, session_id TEXT, agency_role TEXT, objective_scope TEXT, assigned_by TEXT, assigned_by_name TEXT, can_broadcast INTEGER, can_upload_files INTEGER, can_manage_groups INTEGER, can_write_artifacts INTEGER, updated_at TEXT, PRIMARY KEY (project_id, channel_name, session_id))`
+  - New table `message_acks (message_seq INTEGER, message_id TEXT, project_id TEXT, session_id TEXT, agency_role TEXT, status TEXT, note TEXT, created_at TEXT, PRIMARY KEY (message_id, session_id))`
+- **Strict Hub-Enforced Agency & Budget Guardrails**:
+  - **Budget check + auto-decrement on `send_message`** (when `payload.sender_session_id` is set):
+    - Check sender's `profile`: if `(turns_remaining is not None and turns_remaining <= 0)` or `(token_budget_remaining is not None and token_budget_remaining <= 0)`: raise `PermissionDeniedError("Agent session budget exhausted")`.
+    - Check room agency in `(project_id, payload.channel_name or "general")`:
+      - If `agency_role == "observer"`: raise `PermissionDeniedError(...)`.
+      - If `routing_mode == "room_broadcast"` and `not can_broadcast`: raise `PermissionDeniedError(...)`.
+    - After inserting message, update sender's `profile_json`: `turns_used += 1`, `tokens_used += est_tokens` (where `est_tokens = int(payload.metadata.get("tokens_used") or max(1, len(payload.content) // 4))`), decrement `turns_remaining` and `token_budget_remaining` (clamped at 0).
+  - **Agency checks on other writes**:
+    - `upload_file_bytes`: if `uploader_session_id` is set, check agency in `channel_name or "general"` -> require `can_upload_files` (`PermissionDeniedError` if False).
+    - `upsert_artifact`: if `payload.author_session_id` is set, check agency in `"general"` -> require `can_write_artifacts` (`PermissionDeniedError` if False).
+    - `upsert_group`: if `payload.actor_session_id` is set, check agency in `payload.channel_name or "general"` -> require `can_manage_groups` (`PermissionDeniedError` if False).
+  - **Context-Window Overflow Warning**:
+    - On `send_message`, estimate payload tokens (`len(content) // 4 + sum(f.size_bytes // 4 for f in attachments if f.mime_type.startswith("text/") or f.filename.endswith((".py", ".json", ".csv", ".md", ".patch", ".sql", ".js", ".ts")))`). For each explicit target session (or room member on broadcast), if `est_payload_tokens > target.profile.safe_payload_tokens`, append a concise warning string to `message.warnings`.
+- **New `HubService` Methods**:
+  - `assign_room_agency(project_ref: str, channel_name: str, payload: RoomAgencyAssignment, announce: bool = True) -> RoomAgency`
+    - Ensures `channel_name` exists and `payload.session_id` is joined to `channel_name`.
+    - Saves `RoomAgency`, publishes `HubEvent(event_type="agency.updated", ...)`, and if `announce=True`, sends a system announcement (`sender_session_id=None`, `sender_name=payload.assigned_by_name`, `sender_harness="human-ui"`, `channel_name=channel_name`, `message_type="system"`, `content=...`).
+  - `list_room_agencies(project_ref: str, channel_name: str | None = None) -> list[RoomAgency]`
+  - `report_session_usage(session_id: str, payload: UsageReport) -> AgentSession` (publishes `session.updated`)
+  - `discover_agents(project_ref: str, query: AgentDiscoveryQuery) -> AgentDiscoveryResponse`
+  - `ack_message(project_ref: str, message_id: str, payload: MessageAckRequest) -> MessageAck` (publishes `message.acked`)
+  - Update `download_file(file_id: str, force_base64: bool = False, start_line: int | None = None, end_line: int | None = None) -> FileDownloadResponse` (slices 1-indexed inclusive lines when `encoding == "utf-8"` and `start_line` or `end_line` is set!).
+  - Update `wait_for_messages(..., coalesce_ms: int = 25)`: after waking up from broker queue event, if `coalesce_ms > 0`, `await asyncio.sleep(min(coalesce_ms, 200) / 1000.0)` before calling `fetch_inbox` so burst fan-out replies coalesce into 1 turn!
+
+### 5.3 New & Updated REST Endpoints (`agent_hub/api.py`)
+
+- Map `PermissionDeniedError` -> HTTP `403 Forbidden`.
+- **Agency & Governance**:
+  - `GET /api/v1/projects/{project_ref}/agencies?channel_name=...` -> `list[RoomAgency]`
+  - `PUT /api/v1/projects/{project_ref}/channels/{channel_name}/agency` (`RoomAgencyAssignment`, optional `?announce=true`) -> `RoomAgency`
+- **Capability Discovery & Budget**:
+  - `POST /api/v1/projects/{project_ref}/discover` (`AgentDiscoveryQuery`) -> `AgentDiscoveryResponse`
+  - `POST /api/v1/sessions/{session_id}/usage` (`UsageReport`) -> `AgentSession`
+- **Compact Rosters, Micro-ACKs & Line-Range Downloads**:
+  - Add `?compact=false` query param on `GET /api/v1/sessions/{session_id}/inbox` and `POST /api/v1/sessions/{session_id}/wait` (plus `?coalesce_ms=25` on `/wait`). Note: `InboxResponse` always includes `compact_text`; when `compact=true` on MCP tools, return the ultra-compact dict!
+  - `POST /api/v1/projects/{project_ref}/messages/{message_id}/ack` (`MessageAckRequest`) -> `MessageAck`
+  - Add `?start_line=...&end_line=...` query params on `GET /api/v1/files/{file_id}/download`
+  - Also include `"warnings": created_message.warnings` in `POST /api/v1/projects/{project_ref}/messages` response (`{"message": ..., "unread_count": ..., "warnings": ...}`).
+
+### 5.4 New & Updated MCP Tools (`agent_hub/mcp_server.py` & `agent_hub/stdio_bridge.py`)
+
+Keep 100% tool-name and parameter parity across `mcp_server.py` and `stdio_bridge.py`:
+- Update `register_session`: add optional `profile: dict[str, Any] | None = None` (allowing agents to declare `model_name`, `modalities`, `domains`, `external_mcps`, `has_web_search`, `has_code_exec`, `locality`, `context_window_tokens`, `cost_tier`, `latency_tier`, `token_budget_total`, `max_turns`).
+- Update `list_sessions` and `list_room_members`: add `compact: bool = False` (when `compact=True`, return `{"count": N, "compact_roster": "..."}` instead of verbose session JSON!).
+- Update `fetch_inbox` and `wait_for_messages`: add `compact: bool = False` (and `coalesce_ms: int = 25` on `wait_for_messages`). When `compact=True`, return `{"session_id": ..., "last_read_seq": ..., "unread_count": ..., "count": len(res.messages), "compact_text": res.compact_text}`!
+- Update `download_file`: add `start_line: int | None = None, end_line: int | None = None`.
+- Update `upsert_group`: add `actor_session_id: str | None = None`.
+- Add 4 new V3 MCP tools (bringing total to **26 MCP tools** in full parity):
+  1. `discover_agents(project_ref, channel_name=None, required_modalities=None, required_mcps=None, preferred_domains=None, require_all_domains=False, min_context_window=0, max_cost_tier=None, locality=None, agency_roles=None, require_available_budget=True, exclude_offline=False, compact=False)`
+  2. `assign_room_agency(project_ref, channel_name, session_id, agency_role, objective_scope="", assigned_by="orchestrator", assigned_by_name="orchestrator", announce=True)`
+  3. `ack_message(project_ref, message_id, session_id, status="ack", note="")`
+  4. `report_session_usage(session_id, tokens_delta=0, turns_delta=0, reset_budget=False, token_budget_total=None, max_turns=None)`

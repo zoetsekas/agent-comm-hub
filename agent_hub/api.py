@@ -6,7 +6,7 @@ import asyncio
 import logging
 import secrets
 from collections.abc import Awaitable, Callable
-from typing import NoReturn, TypeVar
+from typing import Any, NoReturn, TypeVar
 
 import anyio
 
@@ -26,11 +26,13 @@ from fastapi import (
     status,
 )
 from fastapi.responses import FileResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from agent_hub import __version__
 from agent_hub.config import HubSettings
 from agent_hub.models import (
+    AgentDiscoveryQuery,
+    AgentDiscoveryResponse,
     AgentGroup,
     AgentSession,
     Artifact,
@@ -45,14 +47,20 @@ from agent_hub.models import (
     IngestBatchRequest,
     IngestBatchResponse,
     Message,
+    MessageAck,
+    MessageAckRequest,
     MessageSend,
     NotFoundError,
+    PermissionDeniedError,
     Project,
     ProjectCreate,
     ProjectFile,
+    RoomAgency,
+    RoomAgencyAssignment,
     RoomMembershipRequest,
     SessionHeartbeat,
     SessionRegister,
+    UsageReport,
 )
 from agent_hub.service import HubService
 
@@ -69,6 +77,7 @@ class MessageSendResponse(BaseModel):
 
     message: Message
     unread_count: int
+    warnings: list[str] = Field(default_factory=list)
 
 
 def _extract_bearer_token(authorization: str | None) -> str | None:
@@ -165,6 +174,8 @@ def _raise_http_error(exc: Exception) -> NoReturn:
     """Translate domain exceptions into standard HTTP status codes."""
     if isinstance(exc, (NotFoundError, KeyError)):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    if isinstance(exc, PermissionDeniedError):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
     if isinstance(exc, ConflictError):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     if isinstance(exc, ValueError):
@@ -176,7 +187,7 @@ async def _call_service(coro: Awaitable[T]) -> T:
     """Execute a service coroutine and map domain exceptions to HTTP responses."""
     try:
         return await coro
-    except (NotFoundError, KeyError, ConflictError, ValueError) as exc:
+    except (NotFoundError, KeyError, PermissionDeniedError, ConflictError, ValueError) as exc:
         _raise_http_error(exc)
 
 
@@ -305,9 +316,20 @@ async def heartbeat_session(
     return await _call_service(service.heartbeat_session(session_id, status=payload.status))
 
 
+def _compact_inbox_payload(inbox: InboxResponse) -> dict[str, Any]:
+    """Build the compact low-token inbox dictionary from an InboxResponse."""
+    return {
+        "session_id": inbox.session_id,
+        "last_read_seq": inbox.last_read_seq,
+        "unread_count": inbox.unread_count,
+        "count": len(inbox.messages),
+        "compact_text": inbox.compact_text,
+    }
+
+
 @router.get(
     "/sessions/{session_id}/inbox",
-    response_model=InboxResponse,
+    response_model=None,
     dependencies=[Depends(require_api_key)],
 )
 async def fetch_inbox(
@@ -315,10 +337,11 @@ async def fetch_inbox(
     since_seq: int | None = Query(default=None, ge=0),
     mark_read: bool = Query(default=True),
     limit: int = Query(default=50, ge=1, le=500),
+    compact: bool = Query(default=False),
     service: HubService = Depends(get_service),
-) -> InboxResponse:
+) -> InboxResponse | dict[str, Any]:
     """Fetch unread messages for an agent session."""
-    return await _call_service(
+    inbox = await _call_service(
         service.fetch_inbox(
             session_id,
             since_seq=since_seq,
@@ -326,11 +349,14 @@ async def fetch_inbox(
             limit=limit,
         )
     )
+    if compact:
+        return _compact_inbox_payload(inbox)
+    return inbox
 
 
 @router.post(
     "/sessions/{session_id}/wait",
-    response_model=InboxResponse,
+    response_model=None,
     dependencies=[Depends(require_api_key)],
 )
 async def wait_for_messages(
@@ -338,21 +364,27 @@ async def wait_for_messages(
     timeout_seconds: float | None = Query(default=None, ge=0.0),
     since_seq: int | None = Query(default=None, ge=0),
     mark_read: bool = Query(default=True),
+    compact: bool = Query(default=False),
+    coalesce_ms: int = Query(default=25, ge=0, le=200),
     service: HubService = Depends(get_service),
     settings: HubSettings = Depends(get_settings),
-) -> InboxResponse:
+) -> InboxResponse | dict[str, Any]:
     """Block without DB polling until a relevant message arrives or timeout expires."""
     effective_timeout = (
         settings.default_wait_timeout if timeout_seconds is None else timeout_seconds
     )
-    return await _call_service(
+    inbox = await _call_service(
         service.wait_for_messages(
             session_id,
             since_seq=since_seq,
             timeout_seconds=effective_timeout,
             mark_read=mark_read,
+            coalesce_ms=coalesce_ms,
         )
     )
+    if compact:
+        return _compact_inbox_payload(inbox)
+    return inbox
 
 
 @router.get(
@@ -393,7 +425,11 @@ async def send_message(
 ) -> MessageSendResponse:
     """Send a channel or direct message within a project."""
     message, unread_count = await _call_service(service.send_message(project_ref, payload))
-    return MessageSendResponse(message=message, unread_count=unread_count)
+    return MessageSendResponse(
+        message=message,
+        unread_count=unread_count,
+        warnings=message.warnings,
+    )
 
 
 @router.post(
@@ -624,10 +660,101 @@ async def get_file_metadata(
 async def download_file_payload(
     file_id: str,
     force_base64: bool = Query(default=False),
+    start_line: int | None = Query(default=None, ge=1),
+    end_line: int | None = Query(default=None, ge=1),
     service: HubService = Depends(get_service),
 ) -> FileDownloadResponse:
     """Download a project file's metadata and UTF-8 text or base64 payload."""
-    return await _call_service(service.download_file(file_id, force_base64=force_base64))
+    return await _call_service(
+        service.download_file(
+            file_id,
+            force_base64=force_base64,
+            start_line=start_line,
+            end_line=end_line,
+        )
+    )
+
+
+@router.get(
+    "/projects/{project_ref}/agencies",
+    response_model=list[RoomAgency],
+    dependencies=[Depends(require_api_key)],
+)
+async def list_room_agencies(
+    project_ref: str,
+    channel_name: str | None = Query(default=None),
+    service: HubService = Depends(get_service),
+) -> list[RoomAgency]:
+    """List room agency role and permission assignments in a project."""
+    return await _call_service(
+        service.list_room_agencies(project_ref, channel_name=channel_name)
+    )
+
+
+@router.put(
+    "/projects/{project_ref}/channels/{channel_name}/agency",
+    response_model=RoomAgency,
+    dependencies=[Depends(require_api_key)],
+)
+async def assign_room_agency(
+    project_ref: str,
+    channel_name: str,
+    payload: RoomAgencyAssignment,
+    announce: bool = Query(default=True),
+    service: HubService = Depends(get_service),
+) -> RoomAgency:
+    """Assign or update an agent session's role and permissions in a room."""
+    return await _call_service(
+        service.assign_room_agency(
+            project_ref,
+            channel_name,
+            payload,
+            announce=announce,
+        )
+    )
+
+
+@router.post(
+    "/projects/{project_ref}/discover",
+    response_model=AgentDiscoveryResponse,
+    dependencies=[Depends(require_api_key)],
+)
+async def discover_agents(
+    project_ref: str,
+    payload: AgentDiscoveryQuery = Body(default_factory=AgentDiscoveryQuery),
+    service: HubService = Depends(get_service),
+) -> AgentDiscoveryResponse:
+    """Matchmake peer agents in a project by capabilities, context, cost, locality, and agency."""
+    return await _call_service(service.discover_agents(project_ref, payload))
+
+
+@router.post(
+    "/sessions/{session_id}/usage",
+    response_model=AgentSession,
+    dependencies=[Depends(require_api_key)],
+)
+async def report_session_usage(
+    session_id: str,
+    payload: UsageReport,
+    service: HubService = Depends(get_service),
+) -> AgentSession:
+    """Report token/turn usage or adjust/reset an agent session's budget."""
+    return await _call_service(service.report_session_usage(session_id, payload))
+
+
+@router.post(
+    "/projects/{project_ref}/messages/{message_id}/ack",
+    response_model=MessageAck,
+    dependencies=[Depends(require_api_key)],
+)
+async def ack_message(
+    project_ref: str,
+    message_id: str,
+    payload: MessageAckRequest,
+    service: HubService = Depends(get_service),
+) -> MessageAck:
+    """Record a lightweight micro-receipt (ack, lgtm, approved, blocked) on a message."""
+    return await _call_service(service.ack_message(project_ref, message_id, payload))
 
 
 @router.get(

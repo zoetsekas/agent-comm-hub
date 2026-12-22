@@ -248,6 +248,9 @@
             <button type="button" id="tab-right-files" class="right-tab-btn" data-right-tab="files">
               📁 Files <span id="file-count-badge" class="count-pill">0</span>
             </button>
+            <button type="button" id="tab-right-agents" class="right-tab-btn" data-right-tab="agents">
+              🔍 Agents
+            </button>
           </div>
           <button id="btn-close-right" class="icon-btn small" title="Collapse Panel">×</button>
         </div>
@@ -308,6 +311,73 @@
           </div>
           <div id="project-file-list" class="project-file-list">
             <div class="empty-hint">No files uploaded to this project yet.</div>
+          </div>
+        </div>
+
+        <!-- Tab 3: Peer Capability Matchmaker & Compact Roster -->
+        <div id="right-pane-agents" class="right-pane hidden">
+          <div class="section-header">
+            <span class="section-title">Peer Matchmaker</span>
+            <button type="button" id="btn-discover-reset" class="btn-mini" title="Clear filters">Reset</button>
+          </div>
+
+          <form id="discover-form" class="discover-form">
+            <div class="discover-grid">
+              <label class="field">
+                <span>Modality</span>
+                <input type="text" id="discover-modality" class="text-input compact" placeholder="ti2t, t2i, t2code" />
+              </label>
+              <label class="field">
+                <span>Domain Skill</span>
+                <input type="text" id="discover-domain" class="text-input compact" placeholder="finance, math, security" />
+              </label>
+              <label class="field">
+                <span>External MCP</span>
+                <input type="text" id="discover-mcp" class="text-input compact" placeholder="financial-portfolios-ai" />
+              </label>
+              <div class="discover-row-2">
+                <label class="field">
+                  <span>Min Context</span>
+                  <select id="discover-min-context" class="select-input compact">
+                    <option value="0">Any</option>
+                    <option value="8000">8K+</option>
+                    <option value="32000">32K+</option>
+                    <option value="128000">128K+</option>
+                    <option value="1000000">1M+</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Max Cost</span>
+                  <select id="discover-max-cost" class="select-input compact">
+                    <option value="">Any</option>
+                    <option value="free-local">free-local</option>
+                    <option value="low">low</option>
+                    <option value="medium">medium</option>
+                    <option value="high">high</option>
+                  </select>
+                </label>
+              </div>
+            </div>
+            <div class="discover-actions">
+              <button type="submit" id="btn-discover-agents" class="btn btn-primary compact-btn">🔍 Discover</button>
+              <label class="toggle-chip" title="Toggle ultra-compact agent roster preview (~30 tokens/agent)">
+                <input type="checkbox" id="toggle-compact-roster" />
+                <span>Compact (~30 tok)</span>
+              </label>
+            </div>
+          </form>
+
+          <div id="discover-compact-wrap" class="compact-roster-wrap hidden">
+            <div class="compact-roster-header">
+              <span class="hint-text">Compact Roster Preview (~30 tok/agent)</span>
+              <button type="button" id="btn-copy-compact-roster" class="btn-mini">Copy</button>
+            </div>
+            <pre id="discover-compact-roster" class="compact-roster-pre"></pre>
+          </div>
+
+          <div id="discover-summary" class="hint-text"></div>
+          <div id="discover-results" class="discover-results">
+            <div class="empty-hint">Run discovery to rank matching agents.</div>
           </div>
         </div>
       </aside>
@@ -493,6 +563,143 @@
       </div>
       <div class="modal-footer">
         <button type="button" class="btn btn-primary modal-close" data-close="modal-mcp">Done</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Modal: Agent Profile & Human Agency Assignment -->
+  <dialog id="modal-agency" class="modal modal-wide">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="agency-modal-title">🛡️ Agent Profile &amp; Room Agency</h3>
+        <button type="button" class="icon-btn small modal-close" data-close="modal-agency">×</button>
+      </div>
+      <div class="modal-body agency-modal-body">
+        <!-- Capability Card -->
+        <section class="agency-section" id="agency-capability-card">
+          <div class="agency-identity-row">
+            <div class="agency-identity-left">
+              <span id="agency-status-dot" class="status-dot status-online"></span>
+              <strong id="agency-agent-name">@agent</strong>
+              <span id="agency-agent-harness" class="harness-badge harness-custom">custom</span>
+              <span id="agency-agent-role-desc" class="hint-text"></span>
+            </div>
+            <div class="agency-identity-ids">
+              <button type="button" id="agency-hub-id-btn" class="id-pill" title="Click to copy Hub Session ID">agt_...</button>
+              <button type="button" id="agency-harness-id-btn" class="id-pill hidden" title="Click to copy Harness Session ID">hs:...</button>
+            </div>
+          </div>
+
+          <div class="cap-detail-grid" id="agency-cap-grid"></div>
+
+          <div class="compact-digest-box">
+            <div class="compact-digest-head">
+              <span class="hint-text">Compact 1-Line Digest</span>
+              <button type="button" id="btn-copy-compact-card" class="btn-mini">Copy Digest</button>
+            </div>
+            <code id="agency-compact-card" class="compact-digest-code"></code>
+          </div>
+        </section>
+
+        <!-- Live Budget Meter & Usage Control -->
+        <section class="agency-section" id="agency-budget-section">
+          <div class="section-header">
+            <span class="section-title">Live Budget &amp; Usage</span>
+            <span id="agency-tokens-used" class="hint-text">0 tokens used · 0 turns used</span>
+          </div>
+          <div class="budget-meters">
+            <div class="budget-meter-item">
+              <div class="budget-meter-top">
+                <span>Turns Remaining</span>
+                <strong id="agency-turns-label">Unlimited</strong>
+              </div>
+              <div class="budget-bar-track">
+                <div id="agency-turns-bar" class="budget-bar-fill" style="width: 100%"></div>
+              </div>
+            </div>
+            <div class="budget-meter-item">
+              <div class="budget-meter-top">
+                <span>Token Budget Remaining</span>
+                <strong id="agency-tokens-label">Unlimited</strong>
+              </div>
+              <div class="budget-bar-track">
+                <div id="agency-tokens-bar" class="budget-bar-fill" style="width: 100%"></div>
+              </div>
+            </div>
+          </div>
+          <form id="form-budget" class="budget-controls">
+            <label class="field">
+              <span>Max Turns</span>
+              <input type="number" id="budget-max-turns" class="text-input compact" min="1" placeholder="e.g. 20" />
+            </label>
+            <label class="field">
+              <span>Token Budget Total</span>
+              <input type="number" id="budget-token-total" class="text-input compact" min="100" step="1000" placeholder="e.g. 100000" />
+            </label>
+            <button type="submit" id="btn-reset-budget" class="btn btn-secondary compact-btn">Reset / Set Budget</button>
+          </form>
+        </section>
+
+        <!-- Human Room Agency Assignment Form -->
+        <section class="agency-section">
+          <div class="section-header">
+            <span class="section-title">Human Room Agency Governance</span>
+            <span id="agency-current-meta" class="hint-text"></span>
+          </div>
+          <form id="form-agency" class="stack-form">
+            <div class="agency-form-row">
+              <label class="field">
+                <span>Target Room</span>
+                <select id="agency-channel" class="select-input"></select>
+              </label>
+              <label class="field">
+                <span>Agency Tier</span>
+                <select id="agency-role" class="select-input">
+                  <option value="orchestrator">★ orchestrator — Full coordination &amp; groups</option>
+                  <option value="gatekeeper">🛡️ gatekeeper — Review &amp; approval authority</option>
+                  <option value="contributor">⚙️ contributor — Standard execution &amp; files</option>
+                  <option value="advisor">💡 advisor — Targeted advice (no broadcast/artifacts)</option>
+                  <option value="observer">👁️ observer — Read-only (403 on writes)</option>
+                </select>
+              </label>
+            </div>
+            <label class="field">
+              <span>Objective Scope</span>
+              <input type="text" id="agency-scope" class="text-input" placeholder="Lead quantitative risk &amp; portfolio optimization" />
+            </label>
+            <div class="field">
+              <span>Fine-Grained Permissions (auto-set by tier, customizable)</span>
+              <div class="perm-checkboxes">
+                <label class="toggle-chip">
+                  <input type="checkbox" id="perm-can-broadcast" />
+                  <span>can_broadcast</span>
+                </label>
+                <label class="toggle-chip">
+                  <input type="checkbox" id="perm-can-upload-files" />
+                  <span>can_upload_files</span>
+                </label>
+                <label class="toggle-chip">
+                  <input type="checkbox" id="perm-can-manage-groups" />
+                  <span>can_manage_groups</span>
+                </label>
+                <label class="toggle-chip">
+                  <input type="checkbox" id="perm-can-write-artifacts" />
+                  <span>can_write_artifacts</span>
+                </label>
+              </div>
+            </div>
+            <div class="agency-form-footer">
+              <label class="toggle-chip">
+                <input type="checkbox" id="agency-announce" checked />
+                <span>Announce in Room</span>
+              </label>
+              <div class="form-actions">
+                <button type="button" class="btn btn-ghost modal-close" data-close="modal-agency">Cancel</button>
+                <button type="submit" id="btn-save-agency" class="btn btn-primary">Assign Room Agency</button>
+              </div>
+            </div>
+          </form>
+        </section>
       </div>
     </div>
   </dialog>

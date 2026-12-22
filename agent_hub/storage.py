@@ -14,13 +14,19 @@ from pathlib import Path
 import aiosqlite
 
 from agent_hub.models import (
+    AgencyRole,
+    AgentDiscoveryQuery,
+    AgentDiscoveryResponse,
     AgentGroup,
     AgentSession,
     Artifact,
     ArtifactUpsert,
+    CapabilityCard,
     Channel,
     ChannelCreate,
     ConflictError,
+    CostTier,
+    DiscoveredAgent,
     FileDownloadResponse,
     GroupUpsert,
     HubError,
@@ -28,15 +34,24 @@ from agent_hub.models import (
     IngestBatchRequest,
     IngestBatchResponse,
     Message,
+    MessageAck,
+    MessageAckRequest,
     MessageSend,
     NotFoundError,
+    PermissionDeniedError,
     Project,
     ProjectCreate,
     ProjectFile,
+    RoomAgency,
+    RoomAgencyAssignment,
     RoutingMode,
     SessionRegister,
     SessionStatus,
+    UsageReport,
     ValidationError,
+    default_permissions_for_role,
+    format_compact_agent_card,
+    format_compact_message,
     generate_id,
     normalize_harness,
     sanitize_filename,
@@ -77,6 +92,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     status TEXT NOT NULL DEFAULT 'online',
     last_read_seq INTEGER NOT NULL DEFAULT 0,
     metadata_json TEXT NOT NULL DEFAULT '{}',
+    profile_json TEXT NOT NULL DEFAULT '{}',
     last_seen_at TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
@@ -105,6 +121,7 @@ CREATE TABLE IF NOT EXISTS messages (
     has_explicit_targets INTEGER NOT NULL DEFAULT 0,
     routing_mode TEXT NOT NULL DEFAULT 'room_broadcast',
     target_group_names_json TEXT NOT NULL DEFAULT '[]',
+    warnings_json TEXT NOT NULL DEFAULT '[]',
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_messages_project_seq
@@ -189,6 +206,38 @@ CREATE TABLE IF NOT EXISTS artifacts (
 );
 CREATE INDEX IF NOT EXISTS idx_artifacts_project_key
     ON artifacts(project_id, key);
+
+CREATE TABLE IF NOT EXISTS room_agencies (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    channel_name TEXT NOT NULL,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    agency_role TEXT NOT NULL DEFAULT 'contributor',
+    objective_scope TEXT NOT NULL DEFAULT '',
+    assigned_by TEXT NOT NULL DEFAULT 'default',
+    assigned_by_name TEXT NOT NULL DEFAULT 'system',
+    can_broadcast INTEGER NOT NULL DEFAULT 1,
+    can_upload_files INTEGER NOT NULL DEFAULT 1,
+    can_manage_groups INTEGER NOT NULL DEFAULT 0,
+    can_write_artifacts INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (project_id, channel_name, session_id)
+);
+CREATE INDEX IF NOT EXISTS idx_room_agencies_lookup
+    ON room_agencies(project_id, channel_name, session_id);
+
+CREATE TABLE IF NOT EXISTS message_acks (
+    message_seq INTEGER NOT NULL REFERENCES messages(seq) ON DELETE CASCADE,
+    message_id TEXT NOT NULL,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    agency_role TEXT NOT NULL DEFAULT 'contributor',
+    status TEXT NOT NULL DEFAULT 'ack',
+    note TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (message_id, session_id)
+);
+CREATE INDEX IF NOT EXISTS idx_message_acks_seq
+    ON message_acks(message_seq, created_at);
 """
 
 
@@ -218,6 +267,59 @@ AND (
   )
 )
 """
+
+
+_COST_TIER_RANK: dict[CostTier, int] = {
+    "free-local": 0,
+    "low": 1,
+    "medium": 2,
+    "high": 3,
+}
+
+_COST_TIER_BONUS: dict[CostTier, float] = {
+    "free-local": 8.0,
+    "low": 6.0,
+    "medium": 4.0,
+    "high": 2.0,
+}
+
+_AGENCY_ROLE_BONUS: dict[AgencyRole, float] = {
+    "orchestrator": 12.0,
+    "gatekeeper": 10.0,
+    "contributor": 8.0,
+    "advisor": 4.0,
+    "observer": 0.0,
+}
+
+_TEXT_LIKE_EXTENSIONS = (
+    ".py",
+    ".json",
+    ".csv",
+    ".md",
+    ".patch",
+    ".sql",
+    ".js",
+    ".ts",
+    ".txt",
+    ".yaml",
+    ".yml",
+    ".toml",
+    ".xml",
+    ".html",
+    ".css",
+    ".sh",
+)
+
+
+def _is_text_like_attachment(pf: ProjectFile) -> bool:
+    mime = pf.mime_type.lower()
+    return (
+        mime.startswith("text/")
+        or "json" in mime
+        or "xml" in mime
+        or "yaml" in mime
+        or pf.filename.lower().endswith(_TEXT_LIKE_EXTENSIONS)
+    )
 
 
 def _is_text_mime(mime_type: str) -> bool:
@@ -260,7 +362,16 @@ class HubStorage:
         self._write_lock = asyncio.Lock()
 
     async def _migrate_schema(self, conn: aiosqlite.Connection) -> None:
-        """Safely migrate existing V1 SQLite databases to V2 columns and backfill targets."""
+        """Safely migrate existing V1/V2 SQLite databases to V3 columns and backfill targets."""
+        cursor = await conn.execute("PRAGMA table_info(sessions)")
+        session_rows = await cursor.fetchall()
+        await cursor.close()
+        session_cols = {str(row["name"]) for row in session_rows}
+        if "profile_json" not in session_cols:
+            await conn.execute(
+                "ALTER TABLE sessions ADD COLUMN profile_json TEXT NOT NULL DEFAULT '{}'"
+            )
+
         cursor = await conn.execute("PRAGMA table_info(messages)")
         rows = await cursor.fetchall()
         await cursor.close()
@@ -277,6 +388,10 @@ class HubStorage:
         if "target_group_names_json" not in existing_cols:
             await conn.execute(
                 "ALTER TABLE messages ADD COLUMN target_group_names_json TEXT NOT NULL DEFAULT '[]'"
+            )
+        if "warnings_json" not in existing_cols:
+            await conn.execute(
+                "ALTER TABLE messages ADD COLUMN warnings_json TEXT NOT NULL DEFAULT '[]'"
             )
 
         await conn.execute(
@@ -321,6 +436,9 @@ class HubStorage:
             await conn.execute("PRAGMA synchronous=NORMAL;")
             await conn.execute("PRAGMA foreign_keys=ON;")
             await conn.execute("PRAGMA busy_timeout=5000;")
+            await conn.execute("PRAGMA temp_store=MEMORY;")
+            if self.db_path != ":memory:":
+                await conn.execute("PRAGMA mmap_size=268435456;")
             async with self._write_lock:
                 await conn.executescript(_SCHEMA_SQL)
                 await self._migrate_schema(conn)
@@ -392,19 +510,48 @@ class HubStorage:
 
     @staticmethod
     def _row_to_session(row: aiosqlite.Row) -> AgentSession:
-        return AgentSession(
+        keys = set(row.keys())
+        capabilities = json.loads(row["capabilities_json"])
+        raw_profile = row["profile_json"] if "profile_json" in keys else "{}"
+        if raw_profile and raw_profile != "{}":
+            profile = CapabilityCard.model_validate_json(raw_profile)
+        else:
+            profile = CapabilityCard(domains=capabilities)
+        session = AgentSession(
             id=row["id"],
             project_id=row["project_id"],
             name=row["name"],
             harness=row["harness"],
             harness_session_id=row["harness_session_id"],
             role=row["role"],
-            capabilities=json.loads(row["capabilities_json"]),
+            capabilities=capabilities,
             status=row["status"],
             last_read_seq=int(row["last_read_seq"]),
             metadata=json.loads(row["metadata_json"]),
+            profile=profile,
             last_seen_at=row["last_seen_at"],
             created_at=row["created_at"],
+        )
+        session.compact_card = format_compact_agent_card(session)
+        return session
+
+    @staticmethod
+    def _row_to_room_agency(row: aiosqlite.Row) -> RoomAgency:
+        keys = set(row.keys())
+        return RoomAgency(
+            project_id=str(row["project_id"]),
+            channel_name=str(row["channel_name"]),
+            session_id=str(row["session_id"]),
+            session_name=str(row["session_name"]) if "session_name" in keys and row["session_name"] else "",
+            agency_role=row["agency_role"],
+            objective_scope=str(row["objective_scope"]),
+            assigned_by=row["assigned_by"],
+            assigned_by_name=str(row["assigned_by_name"]),
+            can_broadcast=bool(row["can_broadcast"]),
+            can_upload_files=bool(row["can_upload_files"]),
+            can_manage_groups=bool(row["can_manage_groups"]),
+            can_write_artifacts=bool(row["can_write_artifacts"]),
+            updated_at=str(row["updated_at"]),
         )
 
     @staticmethod
@@ -414,6 +561,7 @@ class HubStorage:
         target_names: list[str] | None = None,
         file_ids: list[str] | None = None,
         attachments: list[ProjectFile] | None = None,
+        acks: list[MessageAck] | None = None,
     ) -> Message:
         keys = set(row.keys())
         routing_mode: RoutingMode = (
@@ -422,6 +570,11 @@ class HubStorage:
         target_groups: list[str] = (
             json.loads(row["target_group_names_json"])
             if "target_group_names_json" in keys
+            else []
+        )
+        warnings: list[str] = (
+            json.loads(row["warnings_json"])
+            if "warnings_json" in keys and row["warnings_json"]
             else []
         )
         return Message(
@@ -445,6 +598,8 @@ class HubStorage:
             content=row["content"],
             reply_to_id=row["reply_to_id"],
             requires_ack=bool(row["requires_ack"]),
+            acks=list(acks) if acks else [],
+            warnings=warnings,
             metadata=json.loads(row["metadata_json"]),
             created_at=row["created_at"],
         )
@@ -857,6 +1012,44 @@ class HubStorage:
             raise NotFoundError(f"Session '{session_id}' not found")
         return row
 
+    async def _get_effective_agency(
+        self,
+        conn: aiosqlite.Connection,
+        project_id: str,
+        channel_name: str,
+        session_id: str,
+        session_name: str = "",
+    ) -> RoomAgency:
+        """Return stored RoomAgency for (project, channel, session) or default contributor."""
+        cursor = await conn.execute(
+            """
+            SELECT ra.*, s.name AS session_name
+            FROM room_agencies ra
+            LEFT JOIN sessions s ON s.id = ra.session_id
+            WHERE ra.project_id = ? AND ra.channel_name = ? AND ra.session_id = ?
+            LIMIT 1
+            """,
+            (project_id, channel_name, session_id),
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
+        if row is not None:
+            return self._row_to_room_agency(row)
+
+        defaults = default_permissions_for_role("contributor")
+        return RoomAgency(
+            project_id=project_id,
+            channel_name=channel_name,
+            session_id=session_id,
+            session_name=session_name,
+            agency_role="contributor",
+            objective_scope="",
+            assigned_by="default",
+            assigned_by_name="system",
+            updated_at=utc_now_iso(),
+            **defaults,
+        )
+
     async def register_session(
         self,
         project_ref: str,
@@ -899,6 +1092,13 @@ class HubStorage:
                     if payload.harness_session_id is not None
                     else existing_row["harness_session_id"]
                 )
+                existing_keys = set(existing_row.keys())
+                if payload.profile is not None:
+                    effective_profile_json = payload.profile.model_dump_json()
+                elif "profile_json" in existing_keys and existing_row["profile_json"]:
+                    effective_profile_json = str(existing_row["profile_json"])
+                else:
+                    effective_profile_json = "{}"
                 try:
                     await conn.execute(
                         """
@@ -910,6 +1110,7 @@ class HubStorage:
                             capabilities_json = ?,
                             status = 'online',
                             metadata_json = ?,
+                            profile_json = ?,
                             last_seen_at = ?
                         WHERE id = ?
                         """,
@@ -920,6 +1121,7 @@ class HubStorage:
                             payload.role,
                             capabilities_json,
                             metadata_json,
+                            effective_profile_json,
                             now,
                             existing_row["id"],
                         ),
@@ -938,15 +1140,21 @@ class HubStorage:
                 return self._row_to_session(updated_row)
 
             session_id = generate_id("agt")
+            initial_profile = (
+                payload.profile
+                if payload.profile is not None
+                else CapabilityCard(domains=payload.capabilities)
+            )
+            profile_json = initial_profile.model_dump_json()
             try:
                 await conn.execute(
                     """
                     INSERT INTO sessions (
                         id, project_id, name, harness, harness_session_id,
                         role, capabilities_json, status, last_read_seq,
-                        metadata_json, last_seen_at, created_at
+                        metadata_json, profile_json, last_seen_at, created_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, 'online', 0, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 'online', 0, ?, ?, ?, ?)
                     """,
                     (
                         session_id,
@@ -957,6 +1165,7 @@ class HubStorage:
                         payload.role,
                         capabilities_json,
                         metadata_json,
+                        profile_json,
                         now,
                         now,
                     ),
@@ -1085,6 +1294,29 @@ class HubStorage:
             project_row = await self._resolve_project_row(conn, project_ref)
             project_id = str(project_row["id"])
             project_slug = str(project_row["slug"])
+
+            if payload.actor_session_id is not None:
+                cursor = await conn.execute(
+                    "SELECT id, name FROM sessions WHERE id = ? AND project_id = ? LIMIT 1",
+                    (payload.actor_session_id, project_id),
+                )
+                actor_row = await cursor.fetchone()
+                await cursor.close()
+                if actor_row is None:
+                    raise NotFoundError(
+                        f"Actor session '{payload.actor_session_id}' not found in project '{project_slug}'"
+                    )
+                actor_agency = await self._get_effective_agency(
+                    conn,
+                    project_id,
+                    payload.channel_name or "general",
+                    payload.actor_session_id,
+                    str(actor_row["name"]),
+                )
+                if not actor_agency.can_manage_groups:
+                    raise PermissionDeniedError(
+                        f"Session '{actor_row['name']}' ({actor_agency.agency_role}) cannot manage groups in #{payload.channel_name or 'general'}"
+                    )
 
             if payload.member_session_ids:
                 placeholders = ",".join("?" for _ in payload.member_session_ids)
@@ -1280,6 +1512,17 @@ class HubStorage:
                     raise NotFoundError(
                         f"Uploader session '{cleaned_uploader_sid}' not found in project '{project_slug}'"
                     )
+                uploader_agency = await self._get_effective_agency(
+                    conn,
+                    project_id,
+                    resolved_channel or "general",
+                    cleaned_uploader_sid,
+                    str(uploader_row["name"]),
+                )
+                if not uploader_agency.can_upload_files:
+                    raise PermissionDeniedError(
+                        f"Session '{uploader_row['name']}' ({uploader_agency.agency_role}) cannot upload files in #{resolved_channel or 'general'}"
+                    )
                 if resolved_uploader_name is None:
                     resolved_uploader_name = str(uploader_row["name"])
 
@@ -1373,8 +1616,17 @@ class HubStorage:
         self,
         file_id: str,
         force_base64: bool = False,
+        start_line: int | None = None,
+        end_line: int | None = None,
     ) -> FileDownloadResponse:
-        """Read file bytes and return UTF-8 text (when text/valid UTF-8) or base64 payload."""
+        """Read file bytes and return UTF-8 text (optionally line-sliced) or base64 payload."""
+        if start_line is not None and start_line < 1:
+            raise ValidationError("start_line must be >= 1")
+        if end_line is not None and end_line < 1:
+            raise ValidationError("end_line must be >= 1")
+        if start_line is not None and end_line is not None and end_line < start_line:
+            raise ValidationError("end_line must be >= start_line")
+
         project_file, disk_path = await self.get_file(file_id)
         if not disk_path.is_file():
             raise NotFoundError(f"File content for '{file_id}' not found on disk")
@@ -1383,10 +1635,25 @@ class HubStorage:
         if not force_base64 and _is_text_mime(project_file.mime_type) and b"\x00" not in data:
             try:
                 text = data.decode("utf-8")
+                all_lines = text.splitlines()
+                total_lines = len(all_lines)
+                if start_line is not None or end_line is not None:
+                    eff_start = 1 if start_line is None else start_line
+                    eff_end = total_lines if end_line is None else min(end_line, total_lines)
+                    sliced_text = "\n".join(all_lines[eff_start - 1 : eff_end])
+                    return FileDownloadResponse(
+                        file=project_file,
+                        encoding="utf-8",
+                        content_text=sliced_text,
+                        total_lines=total_lines,
+                        start_line=eff_start,
+                        end_line=eff_end,
+                    )
                 return FileDownloadResponse(
                     file=project_file,
                     encoding="utf-8",
                     content_text=text,
+                    total_lines=total_lines,
                 )
             except UnicodeDecodeError:
                 pass
@@ -1472,6 +1739,33 @@ class HubStorage:
             fids.append(pf.id)
             attachments.append(pf)
 
+        cursor = await conn.execute(
+            f"""
+            SELECT ma.*, s.name AS session_name
+            FROM message_acks ma
+            LEFT JOIN sessions s ON s.id = ma.session_id
+            WHERE ma.message_seq IN ({placeholders})
+            ORDER BY ma.created_at ASC, ma.rowid ASC
+            """,
+            tuple(seqs),
+        )
+        ack_rows = await cursor.fetchall()
+        await cursor.close()
+
+        acks_by_seq: dict[int, list[MessageAck]] = {seq: [] for seq in seqs}
+        for arow in ack_rows:
+            acks_by_seq[int(arow["message_seq"])].append(
+                MessageAck(
+                    message_id=str(arow["message_id"]),
+                    session_id=str(arow["session_id"]),
+                    session_name=str(arow["session_name"] or arow["session_id"]),
+                    agency_role=str(arow["agency_role"]),
+                    status=arow["status"],
+                    note=str(arow["note"]),
+                    created_at=str(arow["created_at"]),
+                )
+            )
+
         messages: list[Message] = []
         for row in rows:
             seq = int(row["seq"])
@@ -1484,6 +1778,7 @@ class HubStorage:
                     target_names=t_names,
                     file_ids=f_ids,
                     attachments=f_objs,
+                    acks=acks_by_seq.get(seq, []),
                 )
             )
         return messages
@@ -1497,6 +1792,7 @@ class HubStorage:
         resolved_channel: str | None,
     ) -> tuple[Message, Channel | None]:
         sender_row: aiosqlite.Row | None = None
+        sender_profile: CapabilityCard | None = None
         if payload.sender_session_id is not None:
             cursor = await conn.execute(
                 "SELECT * FROM sessions WHERE id = ? AND project_id = ? LIMIT 1",
@@ -1508,6 +1804,15 @@ class HubStorage:
                 raise NotFoundError(
                     f"Sender session '{payload.sender_session_id}' not found in project '{project_slug}'"
                 )
+            sender_profile = self._row_to_session(sender_row).profile
+            if (
+                sender_profile.turns_remaining is not None
+                and sender_profile.turns_remaining <= 0
+            ) or (
+                sender_profile.token_budget_remaining is not None
+                and sender_profile.token_budget_remaining <= 0
+            ):
+                raise PermissionDeniedError("Agent session budget exhausted")
 
         # Resolve ordered unique target sessions from recipient_session_id, target_session_ids, and target_group_names
         explicit_sids: list[str] = []
@@ -1617,6 +1922,66 @@ class HubStorage:
                     )
                 attachments.append(files_by_id[fid])
 
+        # Enforce room agency permissions before mutating state
+        if sender_row is not None:
+            agency_channel = resolved_channel if resolved_channel is not None else "general"
+            sender_agency = await self._get_effective_agency(
+                conn,
+                project_id,
+                agency_channel,
+                str(sender_row["id"]),
+                str(sender_row["name"]),
+            )
+            if sender_agency.agency_role == "observer":
+                raise PermissionDeniedError(
+                    f"Session '{sender_row['name']}' is an observer in #{agency_channel} and cannot send messages"
+                )
+            if routing_mode == "room_broadcast" and not sender_agency.can_broadcast:
+                raise PermissionDeniedError(
+                    f"Session '{sender_row['name']}' ({sender_agency.agency_role}) cannot broadcast in #{agency_channel}"
+                )
+
+        # Estimate payload tokens and check recipient safe_payload_tokens
+        est_payload_tokens = (len(payload.content) // 4) + sum(
+            att.size_bytes // 4 for att in attachments if _is_text_like_attachment(att)
+        )
+        warnings: list[str] = []
+        recipient_rows: list[aiosqlite.Row] = []
+        if has_explicit_targets and resolved_targets:
+            placeholders = ",".join("?" for _ in resolved_targets)
+            cursor = await conn.execute(
+                f"SELECT * FROM sessions WHERE project_id = ? AND id IN ({placeholders})",
+                (project_id, *resolved_targets),
+            )
+            recipient_rows = list(await cursor.fetchall())
+            await cursor.close()
+        elif not has_explicit_targets:
+            target_room = resolved_channel or "general"
+            cursor = await conn.execute(
+                """
+                SELECT s.*
+                FROM sessions s
+                JOIN channel_members cm ON cm.session_id = s.id
+                JOIN channels c ON c.id = cm.channel_id
+                WHERE c.project_id = ? AND c.name = ?
+                """,
+                (project_id, target_room),
+            )
+            recipient_rows = list(await cursor.fetchall())
+            await cursor.close()
+
+        for rrow in recipient_rows:
+            if payload.sender_session_id is not None and str(rrow["id"]) == payload.sender_session_id:
+                continue
+            rsess = self._row_to_session(rrow)
+            safe_limit = rsess.profile.safe_payload_tokens or max(
+                256, rsess.profile.context_window_tokens // 4
+            )
+            if est_payload_tokens > safe_limit:
+                warnings.append(
+                    f"Payload (~{est_payload_tokens} tok) exceeds @{rsess.name} safe_payload_tokens ({safe_limit})"
+                )
+
         created_channel: Channel | None = None
         if resolved_channel is not None:
             channel_id, created_channel = await self._ensure_channel_id(
@@ -1651,6 +2016,7 @@ class HubStorage:
         created_at = payload.created_at or utc_now_iso()
         metadata_json = json.dumps(payload.metadata)
         target_groups_json = json.dumps(payload.target_group_names)
+        warnings_json = json.dumps(warnings)
 
         cursor = await conn.execute(
             """
@@ -1660,9 +2026,9 @@ class HubStorage:
                 recipient_session_id, recipient_name, message_type,
                 content, reply_to_id, requires_ack, metadata_json,
                 has_explicit_targets, routing_mode, target_group_names_json,
-                created_at
+                warnings_json, created_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 msg_id,
@@ -1682,6 +2048,7 @@ class HubStorage:
                 int(has_explicit_targets),
                 routing_mode,
                 target_groups_json,
+                warnings_json,
                 created_at,
             ),
         )
@@ -1708,10 +2075,29 @@ class HubStorage:
                 (seq_int, fid, ord_idx),
             )
 
-        if sender_row is not None:
+        if sender_row is not None and sender_profile is not None:
+            raw_meta_tokens = payload.metadata.get("tokens_used")
+            try:
+                est_msg_tokens = (
+                    int(raw_meta_tokens)
+                    if raw_meta_tokens is not None
+                    else max(1, len(payload.content) // 4)
+                )
+            except (TypeError, ValueError):
+                est_msg_tokens = max(1, len(payload.content) // 4)
+            est_msg_tokens = max(1, est_msg_tokens)
+
+            sender_profile.turns_used += 1
+            sender_profile.tokens_used += est_msg_tokens
+            if sender_profile.turns_remaining is not None:
+                sender_profile.turns_remaining = max(0, sender_profile.turns_remaining - 1)
+            if sender_profile.token_budget_remaining is not None:
+                sender_profile.token_budget_remaining = max(
+                    0, sender_profile.token_budget_remaining - est_msg_tokens
+                )
             await conn.execute(
-                "UPDATE sessions SET last_seen_at = ? WHERE id = ?",
-                (utc_now_iso(), sender_row["id"]),
+                "UPDATE sessions SET last_seen_at = ?, profile_json = ? WHERE id = ?",
+                (utc_now_iso(), sender_profile.model_dump_json(), sender_row["id"]),
             )
 
         message = Message(
@@ -1735,6 +2121,8 @@ class HubStorage:
             content=payload.content,
             reply_to_id=payload.reply_to_id,
             requires_ack=payload.requires_ack,
+            acks=[],
+            warnings=warnings,
             metadata=payload.metadata,
             created_at=created_at,
         )
@@ -1817,16 +2205,17 @@ class HubStorage:
 
         now = utc_now_iso()
         session_id = generate_id("agt")
+        default_profile_json = CapabilityCard().model_dump_json()
         await conn.execute(
             """
             INSERT INTO sessions (
                 id, project_id, name, harness, harness_session_id,
                 role, capabilities_json, status, last_read_seq,
-                metadata_json, last_seen_at, created_at
+                metadata_json, profile_json, last_seen_at, created_at
             )
-            VALUES (?, ?, ?, ?, ?, '', '[]', 'online', 0, '{}', ?, ?)
+            VALUES (?, ?, ?, ?, ?, '', '[]', 'online', 0, '{}', ?, ?, ?)
             """,
-            (session_id, project_id, name, harness, harness_sid, now, now),
+            (session_id, project_id, name, harness, harness_sid, default_profile_json, now, now),
         )
         await self._add_session_to_rooms(conn, project_id, session_id, [])
         created_row = await self._get_session_row(conn, session_id)
@@ -1992,12 +2381,14 @@ class HubStorage:
                 last_read_seq=current_last_read,
             )
 
+        compact_text = "\n".join(format_compact_message(m) for m in messages)
         return InboxResponse(
             session_id=session_id,
             project_id=project_id,
             last_read_seq=current_last_read,
             unread_count=unread_count,
             messages=messages,
+            compact_text=compact_text,
         )
 
     async def upsert_artifact(
@@ -2016,7 +2407,7 @@ class HubStorage:
 
             if payload.author_session_id is not None:
                 cursor = await conn.execute(
-                    "SELECT id FROM sessions WHERE id = ? AND project_id = ? LIMIT 1",
+                    "SELECT id, name FROM sessions WHERE id = ? AND project_id = ? LIMIT 1",
                     (payload.author_session_id, project_id),
                 )
                 author_row = await cursor.fetchone()
@@ -2024,6 +2415,17 @@ class HubStorage:
                 if author_row is None:
                     raise NotFoundError(
                         f"Author session '{payload.author_session_id}' not found in project '{project_slug}'"
+                    )
+                author_agency = await self._get_effective_agency(
+                    conn,
+                    project_id,
+                    "general",
+                    payload.author_session_id,
+                    str(author_row["name"]),
+                )
+                if not author_agency.can_write_artifacts:
+                    raise PermissionDeniedError(
+                        f"Session '{author_row['name']}' ({author_agency.agency_role}) cannot write artifacts"
                     )
 
             cursor = await conn.execute(
@@ -2128,3 +2530,487 @@ class HubStorage:
         rows = await cursor.fetchall()
         await cursor.close()
         return [self._row_to_artifact(row) for row in rows]
+
+    async def assign_room_agency(
+        self,
+        project_ref: str,
+        channel_name: str,
+        payload: RoomAgencyAssignment,
+    ) -> RoomAgency:
+        """Assign an agent session's room agency role and governance permissions."""
+        conn = self._require_conn()
+        normalized_channel = slugify(channel_name)
+        now = utc_now_iso()
+        defaults = default_permissions_for_role(payload.agency_role)
+        can_broadcast = (
+            payload.can_broadcast
+            if payload.can_broadcast is not None
+            else defaults["can_broadcast"]
+        )
+        can_upload_files = (
+            payload.can_upload_files
+            if payload.can_upload_files is not None
+            else defaults["can_upload_files"]
+        )
+        can_manage_groups = (
+            payload.can_manage_groups
+            if payload.can_manage_groups is not None
+            else defaults["can_manage_groups"]
+        )
+        can_write_artifacts = (
+            payload.can_write_artifacts
+            if payload.can_write_artifacts is not None
+            else defaults["can_write_artifacts"]
+        )
+
+        async with self._write_lock:
+            project_row = await self._resolve_project_row(conn, project_ref)
+            project_id = str(project_row["id"])
+            project_slug = str(project_row["slug"])
+
+            cursor = await conn.execute(
+                "SELECT id, name FROM sessions WHERE id = ? AND project_id = ? LIMIT 1",
+                (payload.session_id, project_id),
+            )
+            sess_row = await cursor.fetchone()
+            await cursor.close()
+            if sess_row is None:
+                raise NotFoundError(
+                    f"Session '{payload.session_id}' not found in project '{project_slug}'"
+                )
+            session_name = str(sess_row["name"])
+
+            channel_id, _ = await self._ensure_channel_id(
+                conn, project_id, normalized_channel
+            )
+            await conn.execute(
+                """
+                INSERT OR IGNORE INTO channel_members (
+                    channel_id, project_id, session_id, joined_at
+                )
+                VALUES (?, ?, ?, ?)
+                """,
+                (channel_id, project_id, payload.session_id, now),
+            )
+
+            await conn.execute(
+                """
+                INSERT INTO room_agencies (
+                    project_id, channel_name, session_id, agency_role,
+                    objective_scope, assigned_by, assigned_by_name,
+                    can_broadcast, can_upload_files, can_manage_groups,
+                    can_write_artifacts, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(project_id, channel_name, session_id) DO UPDATE SET
+                    agency_role = excluded.agency_role,
+                    objective_scope = excluded.objective_scope,
+                    assigned_by = excluded.assigned_by,
+                    assigned_by_name = excluded.assigned_by_name,
+                    can_broadcast = excluded.can_broadcast,
+                    can_upload_files = excluded.can_upload_files,
+                    can_manage_groups = excluded.can_manage_groups,
+                    can_write_artifacts = excluded.can_write_artifacts,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    project_id,
+                    normalized_channel,
+                    payload.session_id,
+                    payload.agency_role,
+                    payload.objective_scope,
+                    payload.assigned_by,
+                    payload.assigned_by_name,
+                    int(can_broadcast),
+                    int(can_upload_files),
+                    int(can_manage_groups),
+                    int(can_write_artifacts),
+                    now,
+                ),
+            )
+            await conn.commit()
+
+        return RoomAgency(
+            project_id=project_id,
+            channel_name=normalized_channel,
+            session_id=payload.session_id,
+            session_name=session_name,
+            agency_role=payload.agency_role,
+            objective_scope=payload.objective_scope,
+            assigned_by=payload.assigned_by,
+            assigned_by_name=payload.assigned_by_name,
+            can_broadcast=can_broadcast,
+            can_upload_files=can_upload_files,
+            can_manage_groups=can_manage_groups,
+            can_write_artifacts=can_write_artifacts,
+            updated_at=now,
+        )
+
+    async def list_room_agencies(
+        self,
+        project_ref: str,
+        channel_name: str | None = None,
+    ) -> list[RoomAgency]:
+        """List stored room agency assignments in a project, optionally filtered by channel."""
+        conn = self._require_conn()
+        project_row = await self._resolve_project_row(conn, project_ref)
+        sql = """
+            SELECT ra.*, s.name AS session_name
+            FROM room_agencies ra
+            JOIN sessions s ON s.id = ra.session_id
+            WHERE ra.project_id = ?
+        """
+        params: list[object] = [project_row["id"]]
+        if channel_name is not None and channel_name.strip():
+            sql += " AND ra.channel_name = ?"
+            params.append(slugify(channel_name))
+        sql += " ORDER BY ra.channel_name ASC, s.name ASC"
+
+        cursor = await conn.execute(sql, tuple(params))
+        rows = await cursor.fetchall()
+        await cursor.close()
+        return [self._row_to_room_agency(row) for row in rows]
+
+    async def report_session_usage(
+        self,
+        session_id: str,
+        payload: UsageReport,
+    ) -> AgentSession:
+        """Apply token/turn usage deltas or reset/top-up an agent session's budget."""
+        conn = self._require_conn()
+        now = utc_now_iso()
+
+        async with self._write_lock:
+            row = await self._get_session_row(conn, session_id)
+            session = self._row_to_session(row)
+            profile = session.profile.model_copy(deep=True)
+
+            old_token_total = profile.token_budget_total
+            old_max_turns = profile.max_turns
+
+            if payload.token_budget_total is not None:
+                profile.token_budget_total = payload.token_budget_total
+            if payload.max_turns is not None:
+                profile.max_turns = payload.max_turns
+
+            if payload.reset_budget:
+                profile.token_budget_remaining = profile.token_budget_total
+                profile.turns_remaining = profile.max_turns
+            else:
+                if payload.token_budget_total is not None:
+                    if profile.token_budget_remaining is None:
+                        profile.token_budget_remaining = max(
+                            0, payload.token_budget_total - profile.tokens_used
+                        )
+                    elif old_token_total is not None:
+                        diff = payload.token_budget_total - old_token_total
+                        profile.token_budget_remaining = max(
+                            0, profile.token_budget_remaining + diff
+                        )
+                if payload.max_turns is not None:
+                    if profile.turns_remaining is None:
+                        profile.turns_remaining = max(
+                            0, payload.max_turns - profile.turns_used
+                        )
+                    elif old_max_turns is not None:
+                        diff_turns = payload.max_turns - old_max_turns
+                        profile.turns_remaining = max(
+                            0, profile.turns_remaining + diff_turns
+                        )
+
+            profile.tokens_used += payload.tokens_delta
+            profile.turns_used += payload.turns_delta
+            if profile.token_budget_remaining is not None:
+                profile.token_budget_remaining = max(
+                    0, profile.token_budget_remaining - payload.tokens_delta
+                )
+            if profile.turns_remaining is not None:
+                profile.turns_remaining = max(
+                    0, profile.turns_remaining - payload.turns_delta
+                )
+
+            await conn.execute(
+                "UPDATE sessions SET profile_json = ?, last_seen_at = ? WHERE id = ?",
+                (profile.model_dump_json(), now, session_id),
+            )
+            await conn.commit()
+            updated_row = await self._get_session_row(conn, session_id)
+            return self._row_to_session(updated_row)
+
+    async def discover_agents(
+        self,
+        project_ref: str,
+        query: AgentDiscoveryQuery,
+    ) -> AgentDiscoveryResponse:
+        """Filter and rank peer agent sessions by capability card, budget, and room agency."""
+        conn = self._require_conn()
+        project_row = await self._resolve_project_row(conn, project_ref)
+        project_id = str(project_row["id"])
+
+        if query.channel_name is not None:
+            cursor = await conn.execute(
+                """
+                SELECT s.*
+                FROM sessions s
+                JOIN channel_members cm ON cm.session_id = s.id
+                JOIN channels c ON c.id = cm.channel_id
+                WHERE c.project_id = ? AND c.name = ?
+                ORDER BY s.created_at ASC
+                """,
+                (project_id, query.channel_name),
+            )
+        else:
+            cursor = await conn.execute(
+                "SELECT * FROM sessions WHERE project_id = ? ORDER BY created_at ASC",
+                (project_id,),
+            )
+        session_rows = list(await cursor.fetchall())
+        await cursor.close()
+
+        effective_channel = query.channel_name or "general"
+        cursor = await conn.execute(
+            """
+            SELECT ra.*, s.name AS session_name
+            FROM room_agencies ra
+            JOIN sessions s ON s.id = ra.session_id
+            WHERE ra.project_id = ? AND ra.channel_name = ?
+            """,
+            (project_id, effective_channel),
+        )
+        agency_rows = await cursor.fetchall()
+        await cursor.close()
+        agencies_by_sid = {
+            str(arow["session_id"]): self._row_to_room_agency(arow) for arow in agency_rows
+        }
+
+        total_candidates = len(session_rows)
+        matches: list[DiscoveredAgent] = []
+
+        for srow in session_rows:
+            session = self._row_to_session(srow)
+            profile = session.profile
+            agency = agencies_by_sid.get(session.id)
+            if agency is None:
+                defaults = default_permissions_for_role("contributor")
+                agency = RoomAgency(
+                    project_id=project_id,
+                    channel_name=effective_channel,
+                    session_id=session.id,
+                    session_name=session.name,
+                    agency_role="contributor",
+                    objective_scope="",
+                    assigned_by="default",
+                    assigned_by_name="system",
+                    updated_at=session.last_seen_at,
+                    **defaults,
+                )
+
+            # Hard filters
+            if query.exclude_offline and session.status == "offline":
+                continue
+
+            has_turns_left = (
+                profile.turns_remaining is None or profile.turns_remaining > 0
+            )
+            has_tokens_left = (
+                profile.token_budget_remaining is None
+                or profile.token_budget_remaining > 0
+            )
+            if query.require_available_budget and not (has_turns_left and has_tokens_left):
+                continue
+
+            if query.required_modalities and not set(query.required_modalities).issubset(
+                set(profile.modalities)
+            ):
+                continue
+
+            if query.required_mcps and not set(query.required_mcps).issubset(
+                set(profile.external_mcps)
+            ):
+                continue
+
+            if profile.context_window_tokens < query.min_context_window:
+                continue
+
+            if (
+                query.max_cost_tier is not None
+                and _COST_TIER_RANK[profile.cost_tier] > _COST_TIER_RANK[query.max_cost_tier]
+            ):
+                continue
+
+            if query.locality is not None and profile.locality != query.locality:
+                continue
+
+            if query.agency_roles and agency.agency_role not in query.agency_roles:
+                continue
+
+            agent_domains = set(profile.domains) | {
+                c.strip().lower() for c in session.capabilities if c.strip()
+            }
+            if (
+                query.require_all_domains
+                and query.preferred_domains
+                and not set(query.preferred_domains).issubset(agent_domains)
+            ):
+                continue
+
+            # Scoring
+            score = 0.0
+            reasons: list[str] = []
+
+            matched_domains = [d for d in query.preferred_domains if d in agent_domains]
+            if matched_domains:
+                score += 25.0 * len(matched_domains)
+                reasons.append(f"domains:{','.join(matched_domains)}")
+
+            if query.required_modalities:
+                score += 10.0
+                reasons.append(f"modalities:{','.join(query.required_modalities)}")
+
+            if query.required_mcps:
+                score += 10.0
+                reasons.append(f"mcps:{','.join(query.required_mcps)}")
+
+            if session.status in ("online", "listening"):
+                score += 10.0
+                reasons.append(f"status:{session.status}")
+            elif session.status == "busy":
+                score += 3.0
+                reasons.append("status:busy")
+
+            if profile.max_turns is None and profile.token_budget_total is None:
+                score += 8.0
+                reasons.append("budget:unlimited")
+            elif has_turns_left and has_tokens_left:
+                ratios: list[float] = []
+                if profile.max_turns is not None and profile.max_turns > 0 and profile.turns_remaining is not None:
+                    ratios.append(profile.turns_remaining / profile.max_turns)
+                if (
+                    profile.token_budget_total is not None
+                    and profile.token_budget_total > 0
+                    and profile.token_budget_remaining is not None
+                ):
+                    ratios.append(profile.token_budget_remaining / profile.token_budget_total)
+                budget_ratio = min(ratios) if ratios else 1.0
+                score += round(10.0 * budget_ratio, 2)
+                reasons.append("budget:available")
+
+            score += _AGENCY_ROLE_BONUS[agency.agency_role]
+            reasons.append(f"agency:{agency.agency_role}")
+
+            score += _COST_TIER_BONUS[profile.cost_tier]
+            reasons.append(f"cost:{profile.cost_tier}")
+
+            session.compact_card = format_compact_agent_card(session, agency)
+            compact_line = f"{session.compact_card} score={score:.1f}"
+            matches.append(
+                DiscoveredAgent(
+                    session=session,
+                    room_agency=agency,
+                    match_score=round(score, 2),
+                    match_reasons=reasons,
+                    compact_line=compact_line,
+                )
+            )
+
+        matches.sort(
+            key=lambda item: (
+                -item.match_score,
+                _COST_TIER_RANK[item.session.profile.cost_tier],
+                -item.session.profile.context_window_tokens,
+                item.session.name,
+            )
+        )
+        compact_roster = "\n".join(item.compact_line for item in matches)
+        return AgentDiscoveryResponse(
+            project_id=project_id,
+            channel_name=query.channel_name,
+            total_candidates=total_candidates,
+            matches=matches,
+            compact_roster=compact_roster,
+        )
+
+    async def ack_message(
+        self,
+        project_ref: str,
+        message_id: str,
+        payload: MessageAckRequest,
+    ) -> MessageAck:
+        """Record or update a micro-receipt acknowledgment on a message."""
+        conn = self._require_conn()
+        now = utc_now_iso()
+
+        async with self._write_lock:
+            project_row = await self._resolve_project_row(conn, project_ref)
+            project_id = str(project_row["id"])
+            project_slug = str(project_row["slug"])
+
+            cursor = await conn.execute(
+                """
+                SELECT seq, channel_name
+                FROM messages
+                WHERE project_id = ? AND id = ?
+                LIMIT 1
+                """,
+                (project_id, message_id.strip()),
+            )
+            msg_row = await cursor.fetchone()
+            await cursor.close()
+            if msg_row is None:
+                raise NotFoundError(
+                    f"Message '{message_id}' not found in project '{project_slug}'"
+                )
+            message_seq = int(msg_row["seq"])
+            channel_name = str(msg_row["channel_name"] or "general")
+
+            cursor = await conn.execute(
+                "SELECT id, name FROM sessions WHERE id = ? AND project_id = ? LIMIT 1",
+                (payload.session_id, project_id),
+            )
+            sess_row = await cursor.fetchone()
+            await cursor.close()
+            if sess_row is None:
+                raise NotFoundError(
+                    f"Session '{payload.session_id}' not found in project '{project_slug}'"
+                )
+            session_name = str(sess_row["name"])
+
+            agency = await self._get_effective_agency(
+                conn, project_id, channel_name, payload.session_id, session_name
+            )
+
+            await conn.execute(
+                """
+                INSERT INTO message_acks (
+                    message_seq, message_id, project_id, session_id,
+                    agency_role, status, note, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(message_id, session_id) DO UPDATE SET
+                    agency_role = excluded.agency_role,
+                    status = excluded.status,
+                    note = excluded.note,
+                    created_at = excluded.created_at
+                """,
+                (
+                    message_seq,
+                    message_id.strip(),
+                    project_id,
+                    payload.session_id,
+                    agency.agency_role,
+                    payload.status,
+                    payload.note,
+                    now,
+                ),
+            )
+            await conn.commit()
+
+        return MessageAck(
+            message_id=message_id.strip(),
+            session_id=payload.session_id,
+            session_name=session_name,
+            agency_role=agency.agency_role,
+            status=payload.status,
+            note=payload.note,
+            created_at=now,
+        )

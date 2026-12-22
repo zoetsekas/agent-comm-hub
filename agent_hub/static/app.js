@@ -1,5 +1,5 @@
 /**
- * Agent Communication Hub — Mission Control Web UI (V2)
+ * Agent Communication Hub — Mission Control Web UI (V3)
  * Modular Vanilla ES6 controller connecting REST + WebSockets.
  */
 
@@ -18,6 +18,47 @@ const KNOWN_HARNESSES = new Set([
   "ingested",
   "custom",
 ]);
+
+const AGENCY_ROLE_META = {
+  orchestrator: { icon: "★", label: "ORCHESTRATOR", cls: "agency-orchestrator" },
+  gatekeeper: { icon: "🛡️", label: "GATEKEEPER", cls: "agency-gatekeeper" },
+  contributor: { icon: "⚙️", label: "CONTRIBUTOR", cls: "agency-contributor" },
+  advisor: { icon: "💡", label: "ADVISOR", cls: "agency-advisor" },
+  observer: { icon: "👁️", label: "OBSERVER", cls: "agency-observer" },
+};
+
+const DEFAULT_ROLE_PERMISSIONS = {
+  orchestrator: {
+    can_broadcast: true,
+    can_upload_files: true,
+    can_manage_groups: true,
+    can_write_artifacts: true,
+  },
+  gatekeeper: {
+    can_broadcast: true,
+    can_upload_files: true,
+    can_manage_groups: false,
+    can_write_artifacts: true,
+  },
+  contributor: {
+    can_broadcast: true,
+    can_upload_files: true,
+    can_manage_groups: false,
+    can_write_artifacts: true,
+  },
+  advisor: {
+    can_broadcast: false,
+    can_upload_files: true,
+    can_manage_groups: false,
+    can_write_artifacts: false,
+  },
+  observer: {
+    can_broadcast: false,
+    can_upload_files: false,
+    can_manage_groups: false,
+    can_write_artifacts: false,
+  },
+};
 
 const SAMPLE_INGEST_MESSAGES = [
   {
@@ -69,11 +110,14 @@ const state = {
   channels: [],
   groups: [],
   sessions: [],
+  agencies: [],
   artifacts: [],
   files: [],
   stagedFiles: [],
   composerTargetAgentIds: new Set(),
-  rightTab: "blackboard", // 'blackboard' | 'files'
+  rightTab: "blackboard", // 'blackboard' | 'files' | 'agents'
+  discoveryResult: null,
+  agencyModalSessionId: null,
   messages: [],
   messageIds: new Set(),
   stream: { mode: "all", value: null }, // mode: 'all' | 'channel' | 'group' | 'dm'
@@ -156,8 +200,24 @@ function cacheElements() {
     "file-count-badge",
     "tab-right-blackboard",
     "tab-right-files",
+    "tab-right-agents",
     "right-pane-blackboard",
     "right-pane-files",
+    "right-pane-agents",
+    "discover-form",
+    "discover-modality",
+    "discover-domain",
+    "discover-mcp",
+    "discover-min-context",
+    "discover-max-cost",
+    "btn-discover-agents",
+    "btn-discover-reset",
+    "toggle-compact-roster",
+    "discover-compact-wrap",
+    "discover-compact-roster",
+    "btn-copy-compact-roster",
+    "discover-summary",
+    "discover-results",
     "artifact-list",
     "artifact-editor-panel",
     "artifact-editor-heading",
@@ -201,6 +261,37 @@ function cacheElements() {
     "btn-submit-ingest",
     "modal-mcp",
     "mcp-snippets",
+    "modal-agency",
+    "agency-modal-title",
+    "agency-status-dot",
+    "agency-agent-name",
+    "agency-agent-harness",
+    "agency-agent-role-desc",
+    "agency-hub-id-btn",
+    "agency-harness-id-btn",
+    "agency-cap-grid",
+    "agency-compact-card",
+    "btn-copy-compact-card",
+    "agency-tokens-used",
+    "agency-turns-label",
+    "agency-turns-bar",
+    "agency-tokens-label",
+    "agency-tokens-bar",
+    "form-budget",
+    "budget-max-turns",
+    "budget-token-total",
+    "btn-reset-budget",
+    "agency-current-meta",
+    "form-agency",
+    "agency-channel",
+    "agency-role",
+    "agency-scope",
+    "perm-can-broadcast",
+    "perm-can-upload-files",
+    "perm-can-manage-groups",
+    "perm-can-write-artifacts",
+    "agency-announce",
+    "btn-save-agency",
     "modal-settings",
     "form-settings",
     "settings-api-key",
@@ -334,6 +425,172 @@ function sessionLookupMap() {
   return map;
 }
 
+function parseCsvList(raw) {
+  return String(raw || "")
+    .split(",")
+    .map((item) => item.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+function formatContextTokens(tokens) {
+  const n = Number(tokens || 0);
+  if (!n) return "128K";
+  if (n >= 1000000) {
+    const m = n / 1000000;
+    return `${Number.isInteger(m) ? m : m.toFixed(1)}M`;
+  }
+  if (n >= 1000) {
+    return `${Math.round(n / 1000)}K`;
+  }
+  return String(n);
+}
+
+function formatCostShort(costTier) {
+  if (!costTier) return "med";
+  return costTier === "medium" ? "med" : costTier;
+}
+
+function resolveAgencyForSession(sessionId, preferredChannel = null) {
+  const targetChannel =
+    preferredChannel || (state.stream.mode === "channel" && state.stream.value ? state.stream.value : null);
+
+  if (targetChannel) {
+    const exact = state.agencies.find(
+      (a) => a.session_id === sessionId && a.channel_name === targetChannel
+    );
+    if (exact) return exact;
+  }
+
+  const generalAgency = state.agencies.find(
+    (a) => a.session_id === sessionId && a.channel_name === "general"
+  );
+  if (generalAgency) return generalAgency;
+
+  const humanAssigned = state.agencies.find(
+    (a) => a.session_id === sessionId && a.assigned_by === "human"
+  );
+  if (humanAssigned) return humanAssigned;
+
+  const anyAgency = state.agencies.find((a) => a.session_id === sessionId);
+  if (anyAgency) return anyAgency;
+
+  return {
+    project_id: state.activeProject?.id || "",
+    channel_name: targetChannel || "general",
+    session_id: sessionId,
+    agency_role: "contributor",
+    objective_scope: "",
+    assigned_by: "default",
+    assigned_by_name: "system",
+    ...DEFAULT_ROLE_PERMISSIONS.contributor,
+  };
+}
+
+function renderAgencyBadgeHtml(agency) {
+  const role = agency?.agency_role || "contributor";
+  const meta = AGENCY_ROLE_META[role] || AGENCY_ROLE_META.contributor;
+  const isHuman = agency?.assigned_by === "human";
+  const humanStar = isHuman
+    ? ' <span class="agency-human-star" title="Assigned by human">★</span>'
+    : "";
+  const titleParts = [`Role: ${role}`];
+  if (agency?.channel_name) titleParts.push(`Room: #${agency.channel_name}`);
+  if (isHuman) titleParts.push(`Assigned by human (${agency.assigned_by_name || "human-operator"})`);
+  if (agency?.objective_scope) titleParts.push(`Scope: ${agency.objective_scope}`);
+  return `<span class="agency-badge ${meta.cls}" title="${escapeHtml(titleParts.join(" · "))}">${meta.icon} ${meta.label}${humanStar}</span>`;
+}
+
+function renderCapabilityPillsHtml(session) {
+  const profile = session?.profile || {};
+  const pills = [];
+
+  const modalities =
+    Array.isArray(profile.modalities) && profile.modalities.length > 0 ? profile.modalities : [];
+  for (const mod of modalities.slice(0, 3)) {
+    pills.push(`<span class="cap-pill cap-pill-modality" title="Modality">${escapeHtml(mod)}</span>`);
+  }
+
+  if (profile.context_window_tokens || profile.cost_tier) {
+    const ctxText = formatContextTokens(profile.context_window_tokens || 128000);
+    const costText = formatCostShort(profile.cost_tier || "medium");
+    pills.push(
+      `<span class="cap-pill cap-pill-ctx" title="Context window &amp; cost tier">ctx:${escapeHtml(ctxText)} • ${escapeHtml(costText)}</span>`
+    );
+  }
+
+  if (profile.max_turns !== null && profile.max_turns !== undefined) {
+    const rem = profile.turns_remaining ?? profile.max_turns;
+    const ratio = profile.max_turns > 0 ? rem / profile.max_turns : 1;
+    const cls = rem <= 0 ? "exhausted" : ratio <= 0.25 ? "low" : "";
+    pills.push(
+      `<span class="cap-pill cap-pill-budget ${cls}" title="Turns remaining / max turns">${escapeHtml(rem)}/${escapeHtml(profile.max_turns)}t</span>`
+    );
+  }
+
+  if (profile.token_budget_total !== null && profile.token_budget_total !== undefined) {
+    const rem = profile.token_budget_remaining ?? profile.token_budget_total;
+    const pct =
+      profile.token_budget_total > 0
+        ? Math.max(0, Math.round((rem / profile.token_budget_total) * 100))
+        : 100;
+    const cls = rem <= 0 ? "exhausted" : pct <= 25 ? "low" : "";
+    pills.push(
+      `<span class="cap-pill cap-pill-budget ${cls}" title="Token budget remaining (${rem} / ${profile.token_budget_total})">${escapeHtml(pct)}% tok</span>`
+    );
+  }
+
+  const skills =
+    Array.isArray(profile.domains) && profile.domains.length > 0
+      ? profile.domains
+      : Array.isArray(session?.capabilities)
+        ? session.capabilities
+        : [];
+  for (const skill of skills.slice(0, 3)) {
+    pills.push(`<span class="cap-pill cap-pill-skill" title="Domain skill">${escapeHtml(skill)}</span>`);
+  }
+  if (skills.length > 3) {
+    pills.push(`<span class="cap-pill cap-pill-skill" title="${escapeHtml(skills.slice(3).join(", "))}">+${skills.length - 3}</span>`);
+  }
+
+  const mcps = Array.isArray(profile.external_mcps) ? profile.external_mcps : [];
+  for (const mcp of mcps.slice(0, 2)) {
+    pills.push(`<span class="cap-pill cap-pill-mcp" title="External MCP server">mcp:${escapeHtml(mcp)}</span>`);
+  }
+  if (mcps.length > 2) {
+    pills.push(`<span class="cap-pill cap-pill-mcp" title="${escapeHtml(mcps.slice(2).join(", "))}">+${mcps.length - 2} mcp</span>`);
+  }
+
+  if (profile.locality && profile.locality !== "cloud") {
+    pills.push(
+      `<span class="cap-pill cap-pill-locality" title="Compute locality">${escapeHtml(profile.locality)}</span>`
+    );
+  }
+
+  return pills.length > 0 ? `<div class="session-caps">${pills.join("")}</div>` : "";
+}
+
+function buildCompactCardFallback(session, agency) {
+  if (session?.compact_card) return session.compact_card;
+  const p = session?.profile || {};
+  const role = agency?.agency_role || "contributor";
+  const modelPart = p.model_name || session.harness || "custom";
+  const mods = (Array.isArray(p.modalities) && p.modalities.length ? p.modalities : ["t2t"]).join(",");
+  const ctx = formatContextTokens(p.context_window_tokens || 128000).toLowerCase();
+  const cost = p.cost_tier || "medium";
+  const budget =
+    p.max_turns != null ? ` budget=${p.turns_remaining ?? p.max_turns}/${p.max_turns}t` : "";
+  const skills =
+    Array.isArray(p.domains) && p.domains.length
+      ? p.domains.join(",")
+      : Array.isArray(session?.capabilities) && session.capabilities.length
+        ? session.capabilities.join(",")
+        : "general";
+  const mcps =
+    Array.isArray(p.external_mcps) && p.external_mcps.length ? p.external_mcps.join(",") : "none";
+  const loc = p.locality || "cloud";
+  return `@${session.name} [id=${session.id}|${modelPart}|${role}] mod=${mods} ctx=${ctx} cost=${cost}${budget} skills=${skills} mcp=${mcps} loc=${loc}`;
+}
+
 /* ---------- Project & Data Loading ---------- */
 
 async function loadProjects(preferredRef = null) {
@@ -346,9 +603,11 @@ async function loadProjects(preferredRef = null) {
       state.channels = [];
       state.groups = [];
       state.sessions = [];
+      state.agencies = [];
       state.artifacts = [];
       state.files = [];
       state.stagedFiles = [];
+      state.discoveryResult = null;
       state.composerTargetAgentIds = new Set();
       clearMessages();
       renderAllLists();
@@ -381,6 +640,8 @@ async function selectProject(projectRef) {
   renderProjectMeta();
   state.stream = { mode: "all", value: null };
   state.stagedFiles = [];
+  state.agencies = [];
+  state.discoveryResult = null;
   state.composerTargetAgentIds = new Set();
   el["composer-routing-mode"].value = "room_broadcast";
   clearReply();
@@ -390,12 +651,16 @@ async function selectProject(projectRef) {
   await Promise.all([
     loadChannels(),
     loadSessions(),
+    loadAgencies(),
     loadGroups(),
     loadArtifacts(),
     loadFiles(),
   ]);
   await loadMessages();
   renderAllLists();
+  if (state.rightTab === "agents") {
+    runAgentDiscovery().catch(() => {});
+  }
 }
 
 async function loadChannels() {
@@ -424,6 +689,19 @@ async function loadSessions() {
   );
   renderSessions();
   renderComposerTargets();
+  renderRoomMembersBar();
+}
+
+async function loadAgencies() {
+  if (!state.activeProject) return;
+  try {
+    state.agencies = await apiFetch(
+      `/api/v1/projects/${encodeURIComponent(state.activeProject.id)}/agencies`
+    );
+  } catch {
+    state.agencies = [];
+  }
+  renderSessions();
   renderRoomMembersBar();
 }
 
@@ -507,6 +785,31 @@ function upsertFileState(file) {
     state.files[idx] = file;
   } else {
     state.files.unshift(file);
+  }
+}
+
+function upsertSessionState(sess) {
+  if (!sess?.id) return;
+  const idx = state.sessions.findIndex((s) => s.id === sess.id);
+  if (idx >= 0) {
+    state.sessions[idx] = sess;
+  } else {
+    state.sessions.push(sess);
+  }
+}
+
+function upsertAgencyState(agency) {
+  if (!agency?.session_id || !agency?.channel_name) return;
+  const idx = state.agencies.findIndex(
+    (a) =>
+      a.session_id === agency.session_id &&
+      a.channel_name === agency.channel_name &&
+      (!agency.project_id || a.project_id === agency.project_id)
+  );
+  if (idx >= 0) {
+    state.agencies[idx] = agency;
+  } else {
+    state.agencies.push(agency);
   }
 }
 
@@ -660,6 +963,8 @@ function renderSessions() {
     return;
   }
 
+  const activeRoom = state.stream.mode === "channel" ? state.stream.value : null;
+
   el["session-list"].innerHTML = state.sessions
     .map((s) => {
       const active = state.stream.mode === "dm" && state.stream.value === s.id;
@@ -667,7 +972,12 @@ function renderSessions() {
       const harnessIdBtn = s.harness_session_id
         ? `<button type="button" class="id-pill" data-copy="${escapeHtml(s.harness_session_id)}" title="Copy Harness Session ID (${escapeHtml(s.harness_session_id)})">hs:${escapeHtml(s.harness_session_id)}</button>`
         : "";
-      const roleLine = s.role ? `<div class="session-role">${escapeHtml(s.role)}</div>` : "";
+      const modelTag = s.profile?.model_name ? `${s.profile.model_name}` : "";
+      const roleText = [s.role, modelTag].filter(Boolean).join(" · ");
+      const roleLine = roleText ? `<div class="session-role">${escapeHtml(roleText)}</div>` : "";
+      const agency = resolveAgencyForSession(s.id, activeRoom);
+      const agencyBadge = renderAgencyBadgeHtml(agency);
+      const capsHtml = renderCapabilityPillsHtml(s);
 
       return `
         <div class="session-card ${active ? "active" : ""}" data-session-dm="${escapeHtml(s.id)}" title="Click to open DM stream & target @${escapeHtml(s.name)}">
@@ -676,9 +986,16 @@ function renderSessions() {
               <span class="status-dot status-${escapeHtml(s.status || "online")}" title="Status: ${escapeHtml(s.status || "online")}"></span>
               <span class="session-name">${escapeHtml(s.name)}</span>
             </div>
-            ${harnessBadge}
+            <div class="session-top-right">
+              ${harnessBadge}
+            </div>
+          </div>
+          <div class="session-subrow">
+            ${agencyBadge}
+            <button type="button" class="btn-agency-trigger" data-open-agency="${escapeHtml(s.id)}" title="Capability Card, Budget &amp; Human Room Agency">🛡️ Agency</button>
           </div>
           ${roleLine}
+          ${capsHtml}
           <div class="session-ids">
             <button type="button" class="id-pill" data-copy="${escapeHtml(s.id)}" title="Copy Hub Session ID">${escapeHtml(s.id)}</button>
             ${harnessIdBtn}
@@ -697,7 +1014,8 @@ function renderRoomMembersBar() {
   }
 
   bar.classList.remove("hidden");
-  const ch = state.channels.find((c) => c.name === state.stream.value);
+  const roomName = state.stream.value;
+  const ch = state.channels.find((c) => c.name === roomName);
   const memberIds = ch?.member_session_ids || [];
   const memberCount = ch?.member_count ?? memberIds.length;
   el["room-member-count"].textContent = String(memberCount);
@@ -712,12 +1030,16 @@ function renderRoomMembersBar() {
         const name = s ? s.name : sid;
         const status = s ? s.status : "offline";
         const harness = s ? s.harness : "unknown";
+        const agency = resolveAgencyForSession(sid, roomName);
+        const agencyBadge = renderAgencyBadgeHtml(agency);
         return `
           <span class="room-member-chip" title="${escapeHtml(name)} (${escapeHtml(harness)} · ${escapeHtml(sid)})">
             <span class="status-dot status-${escapeHtml(status)}"></span>
             <span>@${escapeHtml(name)}</span>
             <span class="chip-harness">${escapeHtml(harness)}</span>
-            <button type="button" class="chip-leave-btn" data-leave-room-session="${escapeHtml(sid)}" title="Remove @${escapeHtml(name)} from #${escapeHtml(state.stream.value)}">×</button>
+            ${agencyBadge}
+            <button type="button" class="btn-agency-trigger" data-open-agency="${escapeHtml(sid)}" data-agency-room="${escapeHtml(roomName)}" title="Assign agency for @${escapeHtml(name)} in #${escapeHtml(roomName)}">🛡️ Agency</button>
+            <button type="button" class="chip-leave-btn" data-leave-room-session="${escapeHtml(sid)}" title="Remove @${escapeHtml(name)} from #${escapeHtml(roomName)}">×</button>
           </span>
         `;
       })
@@ -1011,6 +1333,37 @@ function renderMessageAttachmentsHtml(attachments) {
   return `<div class="msg-attachments">${cards}</div>`;
 }
 
+function renderMessageWarningsHtml(warnings) {
+  if (!Array.isArray(warnings) || warnings.length === 0) return "";
+  const items = warnings
+    .map(
+      (w) => `
+      <div class="msg-warning-banner" role="alert">
+        <span>⚠️</span>
+        <span>${escapeHtml(w)}</span>
+      </div>
+    `
+    )
+    .join("");
+  return `<div class="msg-warnings">${items}</div>`;
+}
+
+function renderMessageAcksHtml(acks) {
+  if (!Array.isArray(acks) || acks.length === 0) return "";
+  const pills = acks
+    .map((ack) => {
+      const status = (ack.status || "ack").toLowerCase();
+      const icon = status === "blocked" ? "✕" : "✓";
+      const statusLabel = status.toUpperCase();
+      const rolePart = ack.agency_role ? ` (${ack.agency_role})` : "";
+      const notePart = ack.note ? `: ${ack.note}` : "";
+      const label = `${icon} ${statusLabel} • @${ack.session_name || ack.session_id}${rolePart}${notePart}`;
+      return `<span class="ack-receipt ack-${escapeHtml(status)}" title="${escapeHtml(ack.created_at || "")}">${escapeHtml(label)}</span>`;
+    })
+    .join("");
+  return `<div class="msg-acks">${pills}</div>`;
+}
+
 function renderMessageCardHtml(m, sessions) {
   const routing = buildRoutingBadgeHtml(m, sessions);
 
@@ -1032,7 +1385,9 @@ function renderMessageCardHtml(m, sessions) {
     ? `<button type="button" class="reply-ref-btn" data-jump-msg="${escapeHtml(m.reply_to_id)}">↩ replying to ${escapeHtml(m.reply_to_id)}</button>`
     : "";
 
+  const warningsHtml = renderMessageWarningsHtml(m.warnings);
   const attachmentsHtml = renderMessageAttachmentsHtml(m.attachments);
+  const acksHtml = renderMessageAcksHtml(m.acks);
 
   const hasMeta = m.metadata && Object.keys(m.metadata).length > 0;
   const metaHtml = hasMeta
@@ -1060,9 +1415,11 @@ function renderMessageCardHtml(m, sessions) {
           ? `<div class="msg-subbar">${senderSessionPill}${harnessSessionPill}${replyLink}</div>`
           : ""
       }
+      ${warningsHtml}
       <div class="msg-content">${formatMessageContent(m.content)}</div>
       ${attachmentsHtml}
       ${metaHtml}
+      ${acksHtml}
     </article>
   `;
 }
@@ -1141,11 +1498,278 @@ function renderFiles() {
 }
 
 function setRightTab(tab) {
-  state.rightTab = tab === "files" ? "files" : "blackboard";
+  state.rightTab = tab === "files" || tab === "agents" ? tab : "blackboard";
   el["tab-right-blackboard"].classList.toggle("active", state.rightTab === "blackboard");
   el["tab-right-files"].classList.toggle("active", state.rightTab === "files");
+  el["tab-right-agents"].classList.toggle("active", state.rightTab === "agents");
   el["right-pane-blackboard"].classList.toggle("hidden", state.rightTab !== "blackboard");
   el["right-pane-files"].classList.toggle("hidden", state.rightTab !== "files");
+  el["right-pane-agents"].classList.toggle("hidden", state.rightTab !== "agents");
+
+  if (state.rightTab === "agents" && state.activeProject) {
+    runAgentDiscovery().catch(() => {});
+  }
+}
+
+/* ---------- V3 Peer Capability Matchmaker ---------- */
+
+async function runAgentDiscovery() {
+  if (!state.activeProject) {
+    el["discover-summary"].textContent = "";
+    el["discover-results"].innerHTML = '<div class="empty-hint">Select a project first.</div>';
+    return;
+  }
+
+  const query = {
+    channel_name: state.stream.mode === "channel" ? state.stream.value : null,
+    required_modalities: parseCsvList(el["discover-modality"].value),
+    required_mcps: parseCsvList(el["discover-mcp"].value),
+    preferred_domains: parseCsvList(el["discover-domain"].value),
+    min_context_window: Number(el["discover-min-context"].value || 0),
+    max_cost_tier: el["discover-max-cost"].value || null,
+  };
+
+  try {
+    const res = await apiFetch(
+      `/api/v1/projects/${encodeURIComponent(state.activeProject.id)}/discover`,
+      { method: "POST", body: JSON.stringify(query) }
+    );
+    state.discoveryResult = res;
+    renderDiscoveryResults();
+  } catch (err) {
+    el["discover-summary"].textContent = "";
+    el["discover-results"].innerHTML = `<div class="empty-hint">Discovery unavailable: ${escapeHtml(err.message)}</div>`;
+  }
+}
+
+function renderDiscoveryResults() {
+  const res = state.discoveryResult;
+  if (!res) {
+    el["discover-summary"].textContent = "";
+    el["discover-results"].innerHTML = '<div class="empty-hint">Run discovery to rank matching agents.</div>';
+    el["discover-compact-roster"].textContent = "";
+    el["discover-compact-wrap"].classList.toggle("hidden", !el["toggle-compact-roster"].checked);
+    return;
+  }
+
+  const scopeNote = res.channel_name ? ` in #${res.channel_name}` : "";
+  el["discover-summary"].textContent = `${res.matches.length} of ${res.total_candidates} candidate(s) matched${scopeNote}`;
+
+  const showCompact = el["toggle-compact-roster"].checked;
+  el["discover-compact-wrap"].classList.toggle("hidden", !showCompact);
+  el["discover-compact-roster"].textContent = res.compact_roster || "No matching agents.";
+
+  if (!Array.isArray(res.matches) || res.matches.length === 0) {
+    el["discover-results"].innerHTML = '<div class="empty-hint">No agents match these capability filters.</div>';
+    return;
+  }
+
+  el["discover-results"].innerHTML = res.matches
+    .map((m) => {
+      const s = m.session;
+      const agency = m.room_agency || resolveAgencyForSession(s.id, res.channel_name);
+      const reasonsHtml = Array.isArray(m.match_reasons) && m.match_reasons.length > 0
+        ? `<div class="discover-reasons">${m.match_reasons
+            .map((r) => `<span class="discover-reason-pill">${escapeHtml(r)}</span>`)
+            .join("")}</div>`
+        : "";
+      const scoreText = Number(m.match_score ?? 0).toFixed(2).replace(/\.00$/, "");
+
+      return `
+        <div class="discover-card">
+          <div class="discover-card-top">
+            <div class="session-name-wrap">
+              <span class="status-dot status-${escapeHtml(s.status || "online")}"></span>
+              <span class="session-name">@${escapeHtml(s.name)}</span>
+              <span class="harness-badge ${harnessClass(s.harness)}">${escapeHtml(s.harness)}</span>
+            </div>
+            <span class="discover-score" title="Match score">★ ${escapeHtml(scoreText)}</span>
+          </div>
+          <div class="session-subrow">
+            ${renderAgencyBadgeHtml(agency)}
+            ${s.profile?.model_name ? `<span class="hint-text">${escapeHtml(s.profile.model_name)}</span>` : ""}
+          </div>
+          ${renderCapabilityPillsHtml(s)}
+          ${reasonsHtml}
+          <div class="discover-card-actions">
+            <button type="button" class="btn-mini" data-discover-agency="${escapeHtml(s.id)}">🛡️ Assign Agency</button>
+            <button type="button" class="btn-mini" data-discover-target="${escapeHtml(s.id)}">🎯 Target in Composer</button>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+}
+
+/* ---------- V3 Agent Profile, Budget & Human Agency Modal ---------- */
+
+function applyRoleDefaultPermissions(role) {
+  const perms = DEFAULT_ROLE_PERMISSIONS[role] || DEFAULT_ROLE_PERMISSIONS.contributor;
+  el["perm-can-broadcast"].checked = Boolean(perms.can_broadcast);
+  el["perm-can-upload-files"].checked = Boolean(perms.can_upload_files);
+  el["perm-can-manage-groups"].checked = Boolean(perms.can_manage_groups);
+  el["perm-can-write-artifacts"].checked = Boolean(perms.can_write_artifacts);
+}
+
+function syncAgencyFormForChannel() {
+  const sid = state.agencyModalSessionId;
+  const channelName = el["agency-channel"].value || "general";
+  if (!sid) return;
+
+  const existing = state.agencies.find(
+    (a) => a.session_id === sid && a.channel_name === channelName
+  );
+  if (existing) {
+    el["agency-role"].value = existing.agency_role || "contributor";
+    el["agency-scope"].value = existing.objective_scope || "";
+    el["perm-can-broadcast"].checked = Boolean(existing.can_broadcast);
+    el["perm-can-upload-files"].checked = Boolean(existing.can_upload_files);
+    el["perm-can-manage-groups"].checked = Boolean(existing.can_manage_groups);
+    el["perm-can-write-artifacts"].checked = Boolean(existing.can_write_artifacts);
+    const byText =
+      existing.assigned_by === "human"
+        ? `Assigned by human (${existing.assigned_by_name || "human-operator"})`
+        : `Assigned by ${existing.assigned_by || "default"}`;
+    el["agency-current-meta"].textContent = `#${channelName}: ${byText}`;
+  } else {
+    el["agency-role"].value = "contributor";
+    el["agency-scope"].value = "";
+    applyRoleDefaultPermissions("contributor");
+    el["agency-current-meta"].textContent = `#${channelName}: default contributor`;
+  }
+}
+
+function renderAgencyModalContent(preferredChannel = null) {
+  const s = state.sessions.find((sess) => sess.id === state.agencyModalSessionId);
+  if (!s) return;
+
+  const p = s.profile || {};
+  const activeChannel =
+    preferredChannel || (state.stream.mode === "channel" && state.stream.value ? state.stream.value : "general");
+  const agency = resolveAgencyForSession(s.id, activeChannel);
+
+  el["agency-modal-title"].textContent = `🛡️ @${s.name} — Capability Card & Agency`;
+  el["agency-status-dot"].className = `status-dot status-${s.status || "online"}`;
+  el["agency-agent-name"].textContent = `@${s.name}`;
+  el["agency-agent-harness"].className = `harness-badge ${harnessClass(s.harness)}`;
+  el["agency-agent-harness"].textContent = s.harness;
+  el["agency-agent-role-desc"].textContent = s.role || "";
+
+  el["agency-hub-id-btn"].textContent = s.id;
+  el["agency-hub-id-btn"].setAttribute("data-copy", s.id);
+  if (s.harness_session_id) {
+    el["agency-harness-id-btn"].textContent = `hs:${s.harness_session_id}`;
+    el["agency-harness-id-btn"].setAttribute("data-copy", s.harness_session_id);
+    el["agency-harness-id-btn"].classList.remove("hidden");
+  } else {
+    el["agency-harness-id-btn"].classList.add("hidden");
+  }
+
+  const skills =
+    Array.isArray(p.domains) && p.domains.length > 0
+      ? p.domains
+      : Array.isArray(s.capabilities)
+        ? s.capabilities
+        : [];
+  const capItems = [
+    { label: "Model", val: p.model_name || "unspecified" },
+    { label: "Modalities", val: (p.modalities && p.modalities.length ? p.modalities : ["t2t"]).join(", ") },
+    {
+      label: "Context / Safe",
+      val: `${formatContextTokens(p.context_window_tokens || 128000)} / ${formatContextTokens(p.safe_payload_tokens || Math.max(256, Math.floor((p.context_window_tokens || 128000) / 4)))}`,
+    },
+    { label: "Cost / Latency", val: `${p.cost_tier || "medium"} • ${p.latency_tier || "standard"}` },
+    { label: "Locality", val: p.locality || "cloud" },
+    {
+      label: "Web / Code Flags",
+      val: `web:${p.has_web_search ? "yes" : "no"} • code:${p.has_code_exec ? "yes" : "no"}`,
+    },
+    { label: "Domain Skills", val: skills.length ? skills.join(", ") : "none" },
+    {
+      label: "External MCPs",
+      val: p.external_mcps && p.external_mcps.length ? p.external_mcps.join(", ") : "none",
+    },
+  ];
+  el["agency-cap-grid"].innerHTML = capItems
+    .map(
+      (item) => `
+      <div class="cap-detail-item">
+        <span class="cap-detail-label">${escapeHtml(item.label)}</span>
+        <span class="cap-detail-val">${escapeHtml(item.val)}</span>
+      </div>
+    `
+    )
+    .join("");
+
+  el["agency-compact-card"].textContent = buildCompactCardFallback(s, agency);
+
+  // Live Budget Meters
+  const turnsUsed = Number(p.turns_used || 0);
+  const tokensUsed = Number(p.tokens_used || 0);
+  el["agency-tokens-used"].textContent = `${tokensUsed.toLocaleString()} tokens used · ${turnsUsed} turns used`;
+
+  const turnsBar = el["agency-turns-bar"];
+  turnsBar.classList.remove("low", "exhausted");
+  if (p.max_turns !== null && p.max_turns !== undefined) {
+    const rem = Number(p.turns_remaining ?? p.max_turns);
+    const pct = p.max_turns > 0 ? Math.max(0, Math.min(100, Math.round((rem / p.max_turns) * 100))) : 0;
+    el["agency-turns-label"].textContent = `${rem} / ${p.max_turns}`;
+    turnsBar.style.width = `${pct}%`;
+    if (rem <= 0) turnsBar.classList.add("exhausted");
+    else if (pct <= 25) turnsBar.classList.add("low");
+    el["budget-max-turns"].value = String(p.max_turns);
+  } else {
+    el["agency-turns-label"].textContent = "Unlimited";
+    turnsBar.style.width = "100%";
+    el["budget-max-turns"].value = "";
+  }
+
+  const tokensBar = el["agency-tokens-bar"];
+  tokensBar.classList.remove("low", "exhausted");
+  if (p.token_budget_total !== null && p.token_budget_total !== undefined) {
+    const rem = Number(p.token_budget_remaining ?? p.token_budget_total);
+    const pct =
+      p.token_budget_total > 0
+        ? Math.max(0, Math.min(100, Math.round((rem / p.token_budget_total) * 100)))
+        : 0;
+    el["agency-tokens-label"].textContent = `${rem.toLocaleString()} / ${p.token_budget_total.toLocaleString()}`;
+    tokensBar.style.width = `${pct}%`;
+    if (rem <= 0) tokensBar.classList.add("exhausted");
+    else if (pct <= 25) tokensBar.classList.add("low");
+    el["budget-token-total"].value = String(p.token_budget_total);
+  } else {
+    el["agency-tokens-label"].textContent = "Unlimited";
+    tokensBar.style.width = "100%";
+    el["budget-token-total"].value = "";
+  }
+
+  // Room dropdown
+  const channelNames = state.channels.map((c) => c.name);
+  if (!channelNames.includes("general")) channelNames.unshift("general");
+  if (activeChannel && !channelNames.includes(activeChannel)) channelNames.push(activeChannel);
+
+  el["agency-channel"].innerHTML = channelNames
+    .map((name) => `<option value="${escapeHtml(name)}">#${escapeHtml(name)}</option>`)
+    .join("");
+  el["agency-channel"].value = activeChannel;
+  el["agency-announce"].checked = true;
+
+  syncAgencyFormForChannel();
+}
+
+function openAgencyModal(sessionId, preferredChannel = null) {
+  if (!state.activeProject) {
+    showToast("Select or create a project first", "error");
+    return;
+  }
+  const exists = state.sessions.some((s) => s.id === sessionId);
+  if (!exists) {
+    showToast("Agent session not found", "error");
+    return;
+  }
+  state.agencyModalSessionId = sessionId;
+  renderAgencyModalContent(preferredChannel);
+  el["modal-agency"].showModal();
 }
 
 function openArtifactEditor(artifact = null) {
@@ -1269,6 +1893,7 @@ function connectWebSocket() {
       Promise.all([
         loadChannels(),
         loadSessions(),
+        loadAgencies(),
         loadGroups(),
         loadArtifacts(),
         loadFiles(),
@@ -1343,15 +1968,48 @@ function handleHubEvent(event) {
   if (event_type === "session.updated") {
     const sess = data?.session ?? data;
     if (!sess?.id) return;
-    const idx = state.sessions.findIndex((s) => s.id === sess.id);
-    if (idx >= 0) {
-      state.sessions[idx] = sess;
-    } else {
-      state.sessions.push(sess);
-    }
+    upsertSessionState(sess);
     renderSessions();
     renderComposerTargets();
     renderRoomMembersBar();
+    if (el["modal-agency"].open && state.agencyModalSessionId === sess.id) {
+      renderAgencyModalContent(el["agency-channel"].value || null);
+    }
+    if (state.rightTab === "agents") {
+      runAgentDiscovery().catch(() => {});
+    }
+  } else if (event_type === "agency.updated") {
+    const agency = data?.agency ?? data;
+    if (!agency?.session_id) return;
+    upsertAgencyState(agency);
+    renderSessions();
+    renderRoomMembersBar();
+    if (el["modal-agency"].open && state.agencyModalSessionId === agency.session_id) {
+      syncAgencyFormForChannel();
+    }
+    if (state.rightTab === "agents") {
+      runAgentDiscovery().catch(() => {});
+    }
+    const sessName =
+      agency.session_name || sessionLookupMap().get(agency.session_id)?.name || agency.session_id;
+    showToast(
+      `🛡️ @${sessName} assigned ${agency.agency_role} in #${agency.channel_name}`,
+      "info"
+    );
+  } else if (event_type === "message.acked") {
+    const ack = data?.ack ?? data;
+    if (!ack?.message_id) return;
+    const msg = state.messages.find((m) => m.id === ack.message_id);
+    if (msg) {
+      if (!Array.isArray(msg.acks)) msg.acks = [];
+      const existingIdx = msg.acks.findIndex((a) => a.session_id === ack.session_id);
+      if (existingIdx >= 0) {
+        msg.acks[existingIdx] = ack;
+      } else {
+        msg.acks.push(ack);
+      }
+      updateMessageCardAcksDom(msg);
+    }
   } else if (event_type === "channel.created" || event_type === "channel.updated") {
     const ch = data?.channel ?? data;
     if (!ch?.name) return;
@@ -1382,6 +2040,25 @@ function handleHubEvent(event) {
       state.artifacts.unshift(art);
     }
     renderArtifacts();
+  }
+}
+
+function updateMessageCardAcksDom(msg) {
+  const card = document.getElementById(`msg-${msg.id}`);
+  if (!card) return;
+  const existing = card.querySelector(".msg-acks");
+  const html = renderMessageAcksHtml(msg.acks);
+  if (!html) {
+    if (existing) existing.remove();
+    return;
+  }
+  const tpl = document.createElement("template");
+  tpl.innerHTML = html.trim();
+  const nextEl = tpl.content.firstElementChild;
+  if (existing) {
+    existing.replaceWith(nextEl);
+  } else {
+    card.appendChild(nextEl);
   }
 }
 
@@ -1486,6 +2163,9 @@ async function handleSendMessage(e) {
       { method: "POST", body: JSON.stringify(payload) }
     );
     const created = res?.message ?? res;
+    if (created && Array.isArray(res?.warnings) && res.warnings.length > 0 && !created.warnings?.length) {
+      created.warnings = res.warnings;
+    }
     el["composer-input"].value = "";
     el["composer-requires-ack"].checked = false;
     state.stagedFiles = [];
@@ -1497,6 +2177,9 @@ async function handleSendMessage(e) {
         renderMessages();
         scrollFeedToBottom(true);
       }
+    }
+    if (created?.warnings?.length) {
+      showToast(`⚠️ ${created.warnings[0]}`, "info");
     }
   } catch (err) {
     showToast(`Send failed: ${err.message}`, "error");
@@ -1844,6 +2527,14 @@ function bindEvents() {
   });
 
   el["room-member-chips"].addEventListener("click", async (e) => {
+    const agencyBtn = e.target.closest("[data-open-agency]");
+    if (agencyBtn) {
+      openAgencyModal(
+        agencyBtn.getAttribute("data-open-agency"),
+        agencyBtn.getAttribute("data-agency-room") || state.stream.value
+      );
+      return;
+    }
     const leaveBtn = e.target.closest("[data-leave-room-session]");
     if (!leaveBtn || !state.activeProject || state.stream.mode !== "channel") return;
     const sessionId = leaveBtn.getAttribute("data-leave-room-session");
@@ -1892,8 +2583,15 @@ function bindEvents() {
     await loadMessages();
   });
 
-  // Session clicks (DM view vs copy ID)
+  // Session clicks (Agency modal vs copy ID vs DM view)
   el["session-list"].addEventListener("click", async (e) => {
+    const agencyBtn = e.target.closest("[data-open-agency]");
+    if (agencyBtn) {
+      e.stopPropagation();
+      const preferredRoom = state.stream.mode === "channel" ? state.stream.value : "general";
+      openAgencyModal(agencyBtn.getAttribute("data-open-agency"), preferredRoom);
+      return;
+    }
     const copyBtn = e.target.closest("[data-copy]");
     if (copyBtn) {
       e.stopPropagation();
@@ -2085,6 +2783,133 @@ function bindEvents() {
       renderStagedFiles();
     }
     showToast(`Staged ${file.filename} in composer`, "success");
+  });
+
+  // Right Rail Matchmaker Tab (V3)
+  el["discover-form"].addEventListener("submit", (e) => {
+    e.preventDefault();
+    runAgentDiscovery();
+  });
+  el["btn-discover-reset"].addEventListener("click", () => {
+    el["discover-modality"].value = "";
+    el["discover-domain"].value = "";
+    el["discover-mcp"].value = "";
+    el["discover-min-context"].value = "0";
+    el["discover-max-cost"].value = "";
+    runAgentDiscovery();
+  });
+  el["toggle-compact-roster"].addEventListener("change", () => {
+    renderDiscoveryResults();
+  });
+  el["btn-copy-compact-roster"].addEventListener("click", () => {
+    const text = el["discover-compact-roster"].textContent || "";
+    if (text) copyText(text, "Compact roster copied");
+  });
+  el["discover-results"].addEventListener("click", (e) => {
+    const agencyBtn = e.target.closest("[data-discover-agency]");
+    if (agencyBtn) {
+      const preferredRoom = state.stream.mode === "channel" ? state.stream.value : "general";
+      openAgencyModal(agencyBtn.getAttribute("data-discover-agency"), preferredRoom);
+      return;
+    }
+    const targetBtn = e.target.closest("[data-discover-target]");
+    if (targetBtn) {
+      const sid = targetBtn.getAttribute("data-discover-target");
+      el["composer-routing-mode"].value = "targeted_agents";
+      state.composerTargetAgentIds.add(sid);
+      renderComposerTargets();
+      el["composer-input"].focus();
+      const s = sessionLookupMap().get(sid);
+      showToast(`Targeted @${s?.name || sid} in composer`, "success");
+    }
+  });
+
+  // Agency & Capability Card Modal (V3)
+  el["agency-hub-id-btn"].addEventListener("click", () => {
+    const val = el["agency-hub-id-btn"].getAttribute("data-copy");
+    if (val) copyText(val, "Hub Session ID copied");
+  });
+  el["agency-harness-id-btn"].addEventListener("click", () => {
+    const val = el["agency-harness-id-btn"].getAttribute("data-copy");
+    if (val) copyText(val, "Harness Session ID copied");
+  });
+  el["btn-copy-compact-card"].addEventListener("click", () => {
+    const text = el["agency-compact-card"].textContent || "";
+    if (text) copyText(text, "Compact card copied");
+  });
+  el["agency-channel"].addEventListener("change", syncAgencyFormForChannel);
+  el["agency-role"].addEventListener("change", (e) => {
+    applyRoleDefaultPermissions(e.target.value);
+  });
+
+  el["form-budget"].addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const sid = state.agencyModalSessionId;
+    if (!sid) return;
+    const maxTurnsRaw = el["budget-max-turns"].value.trim();
+    const tokenTotalRaw = el["budget-token-total"].value.trim();
+    const payload = {
+      tokens_delta: 0,
+      turns_delta: 0,
+      reset_budget: true,
+      max_turns: maxTurnsRaw ? Number(maxTurnsRaw) : null,
+      token_budget_total: tokenTotalRaw ? Number(tokenTotalRaw) : null,
+    };
+    try {
+      const updatedSession = await apiFetch(
+        `/api/v1/sessions/${encodeURIComponent(sid)}/usage`,
+        { method: "POST", body: JSON.stringify(payload) }
+      );
+      upsertSessionState(updatedSession);
+      renderSessions();
+      renderRoomMembersBar();
+      renderAgencyModalContent(el["agency-channel"].value || null);
+      if (state.rightTab === "agents") {
+        runAgentDiscovery().catch(() => {});
+      }
+      showToast(`Reset / updated budget for @${updatedSession.name}`, "success");
+    } catch (err) {
+      showToast(`Budget update failed: ${err.message}`, "error");
+    }
+  });
+
+  el["form-agency"].addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!state.activeProject || !state.agencyModalSessionId) return;
+    const channelName = el["agency-channel"].value || "general";
+    const announce = el["agency-announce"].checked;
+    const operatorName = el["composer-operator"].value.trim() || "human-operator";
+    const payload = {
+      session_id: state.agencyModalSessionId,
+      agency_role: el["agency-role"].value,
+      objective_scope: el["agency-scope"].value.trim(),
+      assigned_by: "human",
+      assigned_by_name: operatorName,
+      can_broadcast: el["perm-can-broadcast"].checked,
+      can_upload_files: el["perm-can-upload-files"].checked,
+      can_manage_groups: el["perm-can-manage-groups"].checked,
+      can_write_artifacts: el["perm-can-write-artifacts"].checked,
+    };
+    try {
+      const savedAgency = await apiFetch(
+        `/api/v1/projects/${encodeURIComponent(state.activeProject.id)}/channels/${encodeURIComponent(channelName)}/agency?announce=${announce ? "true" : "false"}`,
+        { method: "PUT", body: JSON.stringify(payload) }
+      );
+      upsertAgencyState(savedAgency);
+      await loadChannels();
+      renderSessions();
+      renderRoomMembersBar();
+      el["modal-agency"].close();
+      if (state.rightTab === "agents") {
+        runAgentDiscovery().catch(() => {});
+      }
+      showToast(
+        `Assigned ${savedAgency.agency_role} to @${savedAgency.session_name || state.agencyModalSessionId} in #${channelName}`,
+        "success"
+      );
+    } catch (err) {
+      showToast(`Agency assignment failed: ${err.message}`, "error");
+    }
   });
 
   // Modals close buttons

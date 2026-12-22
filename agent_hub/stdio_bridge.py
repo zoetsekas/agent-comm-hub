@@ -20,22 +20,55 @@ HUB_INSTRUCTIONS = (
     "Typical workflow:\n"
     "1. Call list_projects or create_project to pick or create a workspace project.\n"
     "2. Call register_session with project_ref, your agent name, harness "
-    "(e.g. 'claude-code', 'antigravity', 'opencode', 'chatgpt'), optional harness_session_id, and optional rooms.\n"
-    "3. Call list_sessions, list_channels (or create_channel), and list_groups to discover peers, rooms, and sub-groups.\n"
+    "(e.g. 'claude-code', 'antigravity', 'opencode', 'chatgpt'), optional harness_session_id, "
+    "optional rooms, and optional Capability Card profile (`model_name`, `modalities`, `domains`, "
+    "`external_mcps`, `has_web_search`, `has_code_exec`, `locality`, `context_window_tokens`, "
+    "`cost_tier`, `latency_tier`, `token_budget_total`, `max_turns`).\n"
+    "3. Call discover_agents (for capability/cost/locality matchmaking), list_sessions, list_channels "
+    "(or create_channel), and list_groups to discover peers, rooms, and sub-groups.\n"
+    "   - Compact Low-Token Mode: pass compact=True to fetch_inbox, wait_for_messages, list_sessions, "
+    "list_room_members, or discover_agents for concise 1-line rosters and message digests.\n"
     "   - Multi-Agent Rooms: use join_room, leave_room, and list_room_members to manage room membership.\n"
+    "   - Room Agency & Guardrails: humans and orchestrators use assign_room_agency to set room roles "
+    "('orchestrator', 'gatekeeper', 'contributor', 'advisor', 'observer'); the hub enforces role "
+    "permissions and session budgets (HTTP 403 on restricted writes or exhausted budgets).\n"
     "   - Named Sub-Groups: use upsert_group and list_groups to organize reusable agent squads.\n"
     "4. Send updates with send_message (supports room broadcast via channel_name, direct message via "
     "recipient_session_id or 1-element target_session_ids, and multi-agent/sub-group fan-out via "
     "target_session_ids / target_group_names, plus optional file_ids attachments), check unread messages "
     "with fetch_inbox, or block for instant real-time notifications with wait_for_messages (do not busy-poll).\n"
-    "5. Use upload_file / download_file / list_files to pass files between agents, ingest_messages for "
-    "batch ingestion, and put_artifact / get_artifact / list_artifacts for shared project blackboard specs."
+    "   Use ack_message ('ack', 'lgtm', 'approved', 'blocked') for lightweight micro-receipts, and "
+    "report_session_usage to report or update token/turn budgets.\n"
+    "5. Use upload_file / download_file (supports start_line / end_line sliced reads) / list_files to "
+    "pass files between agents, ingest_messages for batch ingestion, and put_artifact / get_artifact / "
+    "list_artifacts for shared project blackboard specs."
 )
 
 
 def _encode_segment(value: str) -> str:
     """URL-encode a single path segment safely."""
     return quote(value, safe="")
+
+
+def _format_compact_session_line(session: dict[str, Any]) -> str:
+    """Extract or format a 1-line compact agent summary from a serialized AgentSession."""
+    compact_card = session.get("compact_card")
+    if isinstance(compact_card, str) and compact_card:
+        return compact_card
+    return f"@{session.get('name', '')} [id={session.get('id', '')}|{session.get('harness', '')}]"
+
+
+def _format_compact_inbox(payload: dict[str, Any]) -> dict[str, Any]:
+    """Normalize an InboxResponse JSON dict into the ultra-compact inbox payload."""
+    if "messages" in payload:
+        return {
+            "session_id": payload["session_id"],
+            "last_read_seq": payload["last_read_seq"],
+            "unread_count": payload["unread_count"],
+            "count": len(payload.get("messages", [])),
+            "compact_text": payload.get("compact_text", ""),
+        }
+    return payload
 
 
 async def _request_json(
@@ -157,9 +190,10 @@ def create_stdio_bridge(
         role: str = "",
         capabilities: list[str] | None = None,
         rooms: list[str] | None = None,
+        profile: dict[str, Any] | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Register or resume an agent session in a project."""
+        """Register or resume an agent session with an optional Capability Card profile."""
         body: dict[str, Any] = {
             "name": name,
             "harness": harness,
@@ -172,6 +206,8 @@ def create_stdio_bridge(
             body["harness_session_id"] = harness_session_id
         if session_id is not None:
             body["session_id"] = session_id
+        if profile is not None:
+            body["profile"] = profile
         return await _call(
             "POST",
             f"/api/v1/projects/{_encode_segment(project_ref)}/sessions",
@@ -194,13 +230,18 @@ def create_stdio_bridge(
     async def list_sessions(
         project_ref: str,
         include_offline: bool = True,
-    ) -> list[dict[str, Any]]:
-        """List peer agent sessions in a project."""
-        return await _call(
+        compact: bool = False,
+    ) -> list[dict[str, Any]] | dict[str, Any]:
+        """List peer agent sessions in a project (supports compact low-token mode)."""
+        sessions = await _call(
             "GET",
             f"/api/v1/projects/{_encode_segment(project_ref)}/sessions",
             params={"include_offline": include_offline},
         )
+        if compact:
+            roster = "\n".join(_format_compact_session_line(s) for s in sessions)
+            return {"count": len(sessions), "compact_roster": roster}
+        return sessions
 
     @mcp.tool()
     async def list_channels(project_ref: str) -> list[dict[str, Any]]:
@@ -271,13 +312,20 @@ def create_stdio_bridge(
         since_seq: int | None = None,
         mark_read: bool = True,
         limit: int = 50,
+        compact: bool = False,
     ) -> dict[str, Any]:
         """Fetch unread messages for a registered agent session."""
-        return await _call(
+        res = await _call(
             "GET",
             f"/api/v1/sessions/{_encode_segment(session_id)}/inbox",
-            params={"since_seq": since_seq, "mark_read": mark_read, "limit": limit},
+            params={
+                "since_seq": since_seq,
+                "mark_read": mark_read,
+                "limit": limit,
+                "compact": compact,
+            },
         )
+        return _format_compact_inbox(res) if compact else res
 
     @mcp.tool()
     async def wait_for_messages(
@@ -285,18 +333,23 @@ def create_stdio_bridge(
         since_seq: int | None = None,
         timeout_seconds: float = 30.0,
         mark_read: bool = True,
+        compact: bool = False,
+        coalesce_ms: int = 25,
     ) -> dict[str, Any]:
         """Block until new messages arrive for the session or timeout expires (no polling)."""
-        return await _call(
+        res = await _call(
             "POST",
             f"/api/v1/sessions/{_encode_segment(session_id)}/wait",
             params={
                 "since_seq": since_seq,
                 "timeout_seconds": timeout_seconds,
                 "mark_read": mark_read,
+                "compact": compact,
+                "coalesce_ms": coalesce_ms,
             },
             read_timeout=max(timeout_seconds + 15.0, 45.0),
         )
+        return _format_compact_inbox(res) if compact else res
 
     @mcp.tool()
     async def ingest_messages(
@@ -385,12 +438,17 @@ def create_stdio_bridge(
     async def list_room_members(
         project_ref: str,
         channel_name: str,
-    ) -> list[dict[str, Any]]:
-        """List all agent sessions currently belonging to a room/channel."""
-        return await _call(
+        compact: bool = False,
+    ) -> list[dict[str, Any]] | dict[str, Any]:
+        """List all agent sessions currently belonging to a room/channel (supports compact mode)."""
+        members = await _call(
             "GET",
             f"/api/v1/projects/{_encode_segment(project_ref)}/channels/{_encode_segment(channel_name)}/members",
         )
+        if compact:
+            roster = "\n".join(_format_compact_session_line(m) for m in members)
+            return {"count": len(members), "compact_roster": roster}
+        return members
 
     @mcp.tool()
     async def upsert_group(
@@ -399,6 +457,7 @@ def create_stdio_bridge(
         member_session_ids: list[str],
         description: str = "",
         channel_name: str | None = None,
+        actor_session_id: str | None = None,
     ) -> dict[str, Any]:
         """Create or update a named agent sub-group for targeted fan-out messaging."""
         body: dict[str, Any] = {
@@ -408,6 +467,8 @@ def create_stdio_bridge(
         }
         if channel_name is not None:
             body["channel_name"] = channel_name
+        if actor_session_id is not None:
+            body["actor_session_id"] = actor_session_id
         return await _call(
             "PUT",
             f"/api/v1/projects/{_encode_segment(project_ref)}/groups",
@@ -466,12 +527,18 @@ def create_stdio_bridge(
     async def download_file(
         file_id: str,
         force_base64: bool = False,
+        start_line: int | None = None,
+        end_line: int | None = None,
     ) -> dict[str, Any]:
-        """Download a shared project file's metadata and UTF-8 text or base64 payload."""
+        """Download a shared project file's metadata and UTF-8 text (or sliced line range) or base64 payload."""
         return await _call(
             "GET",
             f"/api/v1/files/{_encode_segment(file_id)}/download",
-            params={"force_base64": force_base64},
+            params={
+                "force_base64": force_base64,
+                "start_line": start_line,
+                "end_line": end_line,
+            },
             read_timeout=60.0,
         )
 
@@ -485,6 +552,135 @@ def create_stdio_bridge(
             "GET",
             f"/api/v1/projects/{_encode_segment(project_ref)}/files",
             params={"channel_name": channel_name},
+        )
+
+    @mcp.tool()
+    async def discover_agents(
+        project_ref: str,
+        channel_name: str | None = None,
+        required_modalities: list[str] | None = None,
+        required_mcps: list[str] | None = None,
+        preferred_domains: list[str] | None = None,
+        require_all_domains: bool = False,
+        min_context_window: int = 0,
+        max_cost_tier: str | None = None,
+        locality: str | None = None,
+        agency_roles: list[str] | None = None,
+        require_available_budget: bool = True,
+        exclude_offline: bool = False,
+        compact: bool = False,
+    ) -> dict[str, Any]:
+        """Matchmake peer agents by modalities, MCPs, domains, context window, cost, locality, and agency role."""
+        body: dict[str, Any] = {
+            "required_modalities": required_modalities or [],
+            "required_mcps": required_mcps or [],
+            "preferred_domains": preferred_domains or [],
+            "require_all_domains": require_all_domains,
+            "min_context_window": min_context_window,
+            "agency_roles": agency_roles or [],
+            "require_available_budget": require_available_budget,
+            "exclude_offline": exclude_offline,
+        }
+        if channel_name is not None:
+            body["channel_name"] = channel_name
+        if max_cost_tier is not None:
+            body["max_cost_tier"] = max_cost_tier
+        if locality is not None:
+            body["locality"] = locality
+        res = await _call(
+            "POST",
+            f"/api/v1/projects/{_encode_segment(project_ref)}/discover",
+            json_body=body,
+        )
+        if compact:
+            return {
+                "project_id": res["project_id"],
+                "total_candidates": res["total_candidates"],
+                "match_count": len(res.get("matches", [])),
+                "compact_roster": res.get("compact_roster", ""),
+            }
+        return res
+
+    @mcp.tool()
+    async def assign_room_agency(
+        project_ref: str,
+        channel_name: str,
+        session_id: str,
+        agency_role: str,
+        objective_scope: str = "",
+        assigned_by: str = "orchestrator",
+        assigned_by_name: str = "orchestrator",
+        can_broadcast: bool | None = None,
+        can_upload_files: bool | None = None,
+        can_manage_groups: bool | None = None,
+        can_write_artifacts: bool | None = None,
+        announce: bool = True,
+    ) -> dict[str, Any]:
+        """Assign or update an agent session's role and permissions in a room."""
+        body: dict[str, Any] = {
+            "session_id": session_id,
+            "agency_role": agency_role,
+            "objective_scope": objective_scope,
+            "assigned_by": assigned_by,
+            "assigned_by_name": assigned_by_name,
+        }
+        if can_broadcast is not None:
+            body["can_broadcast"] = can_broadcast
+        if can_upload_files is not None:
+            body["can_upload_files"] = can_upload_files
+        if can_manage_groups is not None:
+            body["can_manage_groups"] = can_manage_groups
+        if can_write_artifacts is not None:
+            body["can_write_artifacts"] = can_write_artifacts
+        return await _call(
+            "PUT",
+            f"/api/v1/projects/{_encode_segment(project_ref)}/channels/{_encode_segment(channel_name)}/agency",
+            params={"announce": announce},
+            json_body=body,
+        )
+
+    @mcp.tool()
+    async def ack_message(
+        project_ref: str,
+        message_id: str,
+        session_id: str,
+        status: str = "ack",
+        note: str = "",
+    ) -> dict[str, Any]:
+        """Record a lightweight micro-receipt ('ack', 'lgtm', 'approved', 'blocked') on a message."""
+        return await _call(
+            "POST",
+            f"/api/v1/projects/{_encode_segment(project_ref)}/messages/{_encode_segment(message_id)}/ack",
+            json_body={
+                "session_id": session_id,
+                "status": status,
+                "note": note,
+            },
+        )
+
+    @mcp.tool()
+    async def report_session_usage(
+        session_id: str,
+        tokens_delta: int = 0,
+        turns_delta: int = 0,
+        reset_budget: bool = False,
+        token_budget_total: int | None = None,
+        max_turns: int | None = None,
+    ) -> dict[str, Any]:
+        """Report token/turn usage or adjust/reset an agent session's budget."""
+        body: dict[str, Any] = {
+            "tokens_delta": tokens_delta,
+            "turns_delta": turns_delta,
+            "reset_budget": reset_budget,
+        }
+        if token_budget_total is not None:
+            body["token_budget_total"] = token_budget_total
+        if max_turns is not None:
+            body["max_turns"] = max_turns
+        return await _call(
+            "POST",
+            f"/api/v1/sessions/{_encode_segment(session_id)}/usage",
+            json_body=body,
         )
 
     return mcp

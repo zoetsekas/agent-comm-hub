@@ -31,6 +31,10 @@ class ValidationError(ValueError, HubError):
     """Raised when domain input fails normalization or validation rules."""
 
 
+class PermissionDeniedError(HubError):
+    """Raised when an agent lacks room agency permissions or exhausts its budget."""
+
+
 class HarnessType(StrEnum):
     """Standard AI agent and UI harness identifiers."""
 
@@ -46,6 +50,13 @@ class HarnessType(StrEnum):
 SessionStatus = Literal["online", "busy", "listening", "offline"]
 
 RoutingMode = Literal["room_broadcast", "direct", "fanout"]
+
+CostTier = Literal["free-local", "low", "medium", "high"]
+LatencyTier = Literal["local-fast", "fast", "standard", "deep-think"]
+LocalityType = Literal["local-airgapped", "local", "cloud-enterprise", "cloud"]
+AgencyRole = Literal["orchestrator", "gatekeeper", "contributor", "advisor", "observer"]
+AssignedBy = Literal["default", "human", "orchestrator"]
+AckStatus = Literal["ack", "lgtm", "approved", "blocked"]
 
 MessageType = Literal[
     "chat",
@@ -69,6 +80,8 @@ EventType = Literal[
     "group.updated",
     "file.uploaded",
     "artifact.updated",
+    "agency.updated",
+    "message.acked",
 ]
 
 _SLUG_INVALID_RE = re.compile(r"[^a-z0-9]+")
@@ -116,6 +129,11 @@ def _clean_unique_ids(values: list[str]) -> list[str]:
 
 def _normalize_slug_list(values: list[str]) -> list[str]:
     normalized = [slugify(item) for item in values if item and item.strip()]
+    return list(dict.fromkeys(normalized))
+
+
+def _normalize_lower_list(values: list[str]) -> list[str]:
+    normalized = [item.strip().lower() for item in values if item and item.strip()]
     return list(dict.fromkeys(normalized))
 
 
@@ -221,6 +239,7 @@ class GroupUpsert(BaseModel):
     description: str = ""
     channel_name: str | None = None
     member_session_ids: list[str] = Field(default_factory=list)
+    actor_session_id: str | None = None
 
     @field_validator("name")
     @classmethod
@@ -242,6 +261,11 @@ class GroupUpsert(BaseModel):
     @classmethod
     def _clean_members(cls, value: list[str]) -> list[str]:
         return _clean_unique_ids(value)
+
+    @field_validator("actor_session_id")
+    @classmethod
+    def _clean_actor(cls, value: str | None) -> str | None:
+        return _clean_optional_str(value)
 
 
 class AgentGroup(BaseModel):
@@ -321,6 +345,199 @@ class FileDownloadResponse(BaseModel):
     encoding: Literal["utf-8", "base64"]
     content_text: str | None = None
     content_base64: str | None = None
+    total_lines: int | None = None
+    start_line: int | None = None
+    end_line: int | None = None
+
+
+class CapabilityCard(BaseModel):
+    """Structured model capability, locality, cost, and budget profile for an agent."""
+
+    model_name: str = ""
+    modalities: list[str] = Field(default_factory=lambda: ["t2t"])
+    domains: list[str] = Field(default_factory=list)
+    external_mcps: list[str] = Field(default_factory=list)
+    has_web_search: bool = False
+    has_code_exec: bool = False
+    locality: LocalityType = "cloud"
+    context_window_tokens: int = 128000
+    safe_payload_tokens: int | None = None
+    latency_tier: LatencyTier = "standard"
+    cost_tier: CostTier = "medium"
+    token_budget_total: int | None = None
+    token_budget_remaining: int | None = None
+    tokens_used: int = 0
+    max_turns: int | None = None
+    turns_remaining: int | None = None
+    turns_used: int = 0
+
+    @field_validator("model_name")
+    @classmethod
+    def _clean_model_name(cls, value: str) -> str:
+        return value.strip()
+
+    @field_validator("modalities")
+    @classmethod
+    def _normalize_modalities(cls, value: list[str]) -> list[str]:
+        cleaned = _normalize_lower_list(value)
+        return cleaned or ["t2t"]
+
+    @field_validator("domains", "external_mcps")
+    @classmethod
+    def _normalize_tags(cls, value: list[str]) -> list[str]:
+        return _normalize_lower_list(value)
+
+    @field_validator("context_window_tokens")
+    @classmethod
+    def _validate_context_window(cls, value: int) -> int:
+        if value < 512:
+            raise ValidationError("context_window_tokens must be >= 512")
+        return value
+
+    @field_validator("safe_payload_tokens")
+    @classmethod
+    def _validate_safe_payload(cls, value: int | None) -> int | None:
+        if value is not None and value < 1:
+            raise ValidationError("safe_payload_tokens must be >= 1")
+        return value
+
+    @field_validator("token_budget_total", "token_budget_remaining", "max_turns", "turns_remaining")
+    @classmethod
+    def _validate_optional_non_negative(cls, value: int | None) -> int | None:
+        if value is not None and value < 0:
+            raise ValidationError("Budget limits must be non-negative")
+        return value
+
+    @field_validator("tokens_used", "turns_used")
+    @classmethod
+    def _validate_non_negative(cls, value: int) -> int:
+        if value < 0:
+            raise ValidationError("Usage counters must be non-negative")
+        return value
+
+    @model_validator(mode="after")
+    def _apply_defaults(self) -> CapabilityCard:
+        if self.safe_payload_tokens is None:
+            self.safe_payload_tokens = max(256, self.context_window_tokens // 4)
+        if self.token_budget_total is not None and self.token_budget_remaining is None:
+            self.token_budget_remaining = self.token_budget_total
+        if self.max_turns is not None and self.turns_remaining is None:
+            self.turns_remaining = self.max_turns
+        return self
+
+
+class UsageReport(BaseModel):
+    """Payload to report token/turn usage or reset/top-up an agent's budget."""
+
+    tokens_delta: int = 0
+    turns_delta: int = 0
+    reset_budget: bool = False
+    token_budget_total: int | None = None
+    max_turns: int | None = None
+
+    @field_validator("tokens_delta", "turns_delta")
+    @classmethod
+    def _validate_deltas(cls, value: int) -> int:
+        if value < 0:
+            raise ValidationError("Usage deltas must be non-negative")
+        return value
+
+    @field_validator("token_budget_total", "max_turns")
+    @classmethod
+    def _validate_totals(cls, value: int | None) -> int | None:
+        if value is not None and value < 0:
+            raise ValidationError("Budget totals must be non-negative")
+        return value
+
+
+_ROLE_DEFAULT_PERMISSIONS: dict[AgencyRole, dict[str, bool]] = {
+    "orchestrator": {
+        "can_broadcast": True,
+        "can_upload_files": True,
+        "can_manage_groups": True,
+        "can_write_artifacts": True,
+    },
+    "gatekeeper": {
+        "can_broadcast": True,
+        "can_upload_files": True,
+        "can_manage_groups": False,
+        "can_write_artifacts": True,
+    },
+    "contributor": {
+        "can_broadcast": True,
+        "can_upload_files": True,
+        "can_manage_groups": False,
+        "can_write_artifacts": True,
+    },
+    "advisor": {
+        "can_broadcast": False,
+        "can_upload_files": True,
+        "can_manage_groups": False,
+        "can_write_artifacts": False,
+    },
+    "observer": {
+        "can_broadcast": False,
+        "can_upload_files": False,
+        "can_manage_groups": False,
+        "can_write_artifacts": False,
+    },
+}
+
+
+def default_permissions_for_role(role: AgencyRole) -> dict[str, bool]:
+    """Return default permission flags for a room agency role."""
+    return dict(_ROLE_DEFAULT_PERMISSIONS[role])
+
+
+class RoomAgencyAssignment(BaseModel):
+    """Payload to assign an agent's governance role and permissions in a room."""
+
+    session_id: str
+    agency_role: AgencyRole
+    objective_scope: str = ""
+    assigned_by: AssignedBy = "human"
+    assigned_by_name: str = "human-operator"
+    can_broadcast: bool | None = None
+    can_upload_files: bool | None = None
+    can_manage_groups: bool | None = None
+    can_write_artifacts: bool | None = None
+
+    @field_validator("session_id")
+    @classmethod
+    def _validate_session_id(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValidationError("session_id cannot be empty")
+        return cleaned
+
+    @field_validator("objective_scope")
+    @classmethod
+    def _clean_scope(cls, value: str) -> str:
+        return value.strip()
+
+    @field_validator("assigned_by_name")
+    @classmethod
+    def _clean_assigned_by_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        return cleaned or "human-operator"
+
+
+class RoomAgency(BaseModel):
+    """Effective room-level agency role and permissions for an agent session."""
+
+    project_id: str
+    channel_name: str
+    session_id: str
+    session_name: str = ""
+    agency_role: AgencyRole = "contributor"
+    objective_scope: str = ""
+    assigned_by: AssignedBy = "default"
+    assigned_by_name: str = "system"
+    can_broadcast: bool = True
+    can_upload_files: bool = True
+    can_manage_groups: bool = False
+    can_write_artifacts: bool = True
+    updated_at: str
 
 
 class SessionRegister(BaseModel):
@@ -334,6 +551,7 @@ class SessionRegister(BaseModel):
     capabilities: list[str] = Field(default_factory=list)
     rooms: list[str] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)
+    profile: CapabilityCard | None = None
 
     @field_validator("name")
     @classmethod
@@ -388,7 +606,96 @@ class AgentSession(BaseModel):
     status: SessionStatus = "online"
     last_read_seq: int = 0
     metadata: dict[str, Any] = Field(default_factory=dict)
+    profile: CapabilityCard = Field(default_factory=CapabilityCard)
+    compact_card: str = ""
     last_seen_at: str
+    created_at: str
+
+
+class AgentDiscoveryQuery(BaseModel):
+    """Filter and scoring criteria to discover capable peer agents."""
+
+    channel_name: str | None = None
+    required_modalities: list[str] = Field(default_factory=list)
+    required_mcps: list[str] = Field(default_factory=list)
+    preferred_domains: list[str] = Field(default_factory=list)
+    require_all_domains: bool = False
+    min_context_window: int = 0
+    max_cost_tier: CostTier | None = None
+    locality: LocalityType | None = None
+    agency_roles: list[AgencyRole] = Field(default_factory=list)
+    require_available_budget: bool = True
+    exclude_offline: bool = False
+
+    @field_validator("channel_name")
+    @classmethod
+    def _normalize_channel(cls, value: str | None) -> str | None:
+        cleaned = _clean_optional_str(value)
+        return slugify(cleaned) if cleaned is not None else None
+
+    @field_validator("required_modalities", "required_mcps", "preferred_domains")
+    @classmethod
+    def _normalize_filters(cls, value: list[str]) -> list[str]:
+        return _normalize_lower_list(value)
+
+    @field_validator("min_context_window")
+    @classmethod
+    def _validate_min_ctx(cls, value: int) -> int:
+        if value < 0:
+            raise ValidationError("min_context_window must be >= 0")
+        return value
+
+
+class DiscoveredAgent(BaseModel):
+    """Ranked agent candidate matching a peer discovery query."""
+
+    session: AgentSession
+    room_agency: RoomAgency | None = None
+    match_score: float
+    match_reasons: list[str] = Field(default_factory=list)
+    compact_line: str
+
+
+class AgentDiscoveryResponse(BaseModel):
+    """Result set returned by peer capability discovery."""
+
+    project_id: str
+    channel_name: str | None = None
+    total_candidates: int
+    matches: list[DiscoveredAgent] = Field(default_factory=list)
+    compact_roster: str = ""
+
+
+class MessageAckRequest(BaseModel):
+    """Payload to record a lightweight micro-receipt on a message."""
+
+    session_id: str
+    status: AckStatus = "ack"
+    note: str = ""
+
+    @field_validator("session_id")
+    @classmethod
+    def _validate_session_id(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValidationError("session_id cannot be empty")
+        return cleaned
+
+    @field_validator("note")
+    @classmethod
+    def _clean_note(cls, value: str) -> str:
+        return value.strip()
+
+
+class MessageAck(BaseModel):
+    """Recorded micro-receipt acknowledging or reviewing a message."""
+
+    message_id: str
+    session_id: str
+    session_name: str
+    agency_role: str = "contributor"
+    status: AckStatus
+    note: str = ""
     created_at: str
 
 
@@ -408,6 +715,8 @@ class MessageSend(BaseModel):
     content: str
     reply_to_id: str | None = None
     requires_ack: bool = False
+    acks: list[MessageAck] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)
     created_at: str | None = None
     _channel_explicit: bool = PrivateAttr(default=False)
@@ -500,6 +809,8 @@ class Message(BaseModel):
     content: str
     reply_to_id: str | None = None
     requires_ack: bool = False
+    acks: list[MessageAck] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)
     created_at: str
 
@@ -533,6 +844,7 @@ class InboxResponse(BaseModel):
     last_read_seq: int
     unread_count: int
     messages: list[Message] = Field(default_factory=list)
+    compact_text: str = ""
 
 
 class ArtifactUpsert(BaseModel):
@@ -585,3 +897,79 @@ class HubEvent(BaseModel):
     seq: int | None = None
     data: dict[str, Any] = Field(default_factory=dict)
     timestamp: str = Field(default_factory=utc_now_iso)
+
+
+def _format_compact_tokens(value: int | None) -> str:
+    if value is None:
+        return "unlim"
+    if value >= 1_000_000 and value % 1_000_000 == 0:
+        return f"{value // 1_000_000}m"
+    if value >= 1000:
+        return f"{value // 1000}k"
+    return str(value)
+
+
+def format_compact_agent_card(
+    session: AgentSession,
+    agency: RoomAgency | None = None,
+) -> str:
+    """Format an agent session (and optional room agency) into a ~30-token 1-line digest."""
+    profile = session.profile
+    role_tag = agency.agency_role if agency is not None else (session.role or session.status)
+    mod_str = ",".join(profile.modalities) if profile.modalities else "t2t"
+    ctx_str = _format_compact_tokens(profile.context_window_tokens)
+
+    if profile.max_turns is not None and profile.token_budget_total is not None:
+        budget_str = (
+            f"{profile.turns_remaining}/{profile.max_turns}t"
+            f"|{_format_compact_tokens(profile.token_budget_remaining)}"
+            f"/{_format_compact_tokens(profile.token_budget_total)}"
+        )
+    elif profile.max_turns is not None:
+        budget_str = f"{profile.turns_remaining}/{profile.max_turns}t"
+    elif profile.token_budget_total is not None:
+        budget_str = (
+            f"{_format_compact_tokens(profile.token_budget_remaining)}"
+            f"/{_format_compact_tokens(profile.token_budget_total)}"
+        )
+    else:
+        budget_str = "unlim"
+
+    skills = profile.domains or [c.strip().lower() for c in session.capabilities if c.strip()]
+    skills_str = ",".join(skills) if skills else "none"
+    mcp_str = ",".join(profile.external_mcps) if profile.external_mcps else "none"
+
+    return (
+        f"@{session.name} [id={session.id}|{session.harness}|{role_tag}] "
+        f"mod={mod_str} ctx={ctx_str} cost={profile.cost_tier} "
+        f"budget={budget_str} skills={skills_str} mcp={mcp_str} loc={profile.locality}"
+    )
+
+
+def format_compact_message(msg: Message) -> str:
+    """Format a message into a dense single-line representation for token-efficient reads."""
+    room = f"#{msg.channel_name}" if msg.channel_name else "DM"
+    targets = ""
+    if msg.routing_mode in ("direct", "fanout"):
+        target_labels = list(msg.target_names or msg.target_session_ids)
+        if msg.target_group_names:
+            target_labels.extend(f"grp:{g}" for g in msg.target_group_names)
+        if target_labels:
+            targets = f" -> {','.join(target_labels)}"
+
+    flags: list[str] = [msg.message_type]
+    if msg.reply_to_id:
+        flags.append(f"re:{msg.reply_to_id}")
+    if msg.requires_ack:
+        flags.append("ACK_REQ")
+    if msg.acks:
+        flags.append("acks=" + ",".join(f"{a.session_name}:{a.status}" for a in msg.acks))
+    if msg.attachments:
+        flags.append("files=" + ",".join(f"{f.id}:{f.filename}" for f in msg.attachments))
+    elif msg.file_ids:
+        flags.append("files=" + ",".join(msg.file_ids))
+    if msg.warnings:
+        flags.append("WARN=" + " | ".join(msg.warnings))
+
+    one_line_content = msg.content.replace("\r\n", "\\n").replace("\n", "\\n").strip()
+    return f"#{msg.seq} [{msg.id}] {room} @{msg.sender_name}{targets} ({'; '.join(flags)}): {one_line_content}"

@@ -11,6 +11,8 @@ from pathlib import Path
 from agent_hub.broker import EventBroker
 from agent_hub.config import HubSettings
 from agent_hub.models import (
+    AgentDiscoveryQuery,
+    AgentDiscoveryResponse,
     AgentGroup,
     AgentSession,
     Artifact,
@@ -25,12 +27,17 @@ from agent_hub.models import (
     IngestBatchRequest,
     IngestBatchResponse,
     Message,
+    MessageAck,
+    MessageAckRequest,
     MessageSend,
     Project,
     ProjectCreate,
     ProjectFile,
+    RoomAgency,
+    RoomAgencyAssignment,
     SessionRegister,
     SessionStatus,
+    UsageReport,
     ValidationError,
 )
 from agent_hub.storage import HubStorage
@@ -244,9 +251,16 @@ class HubService:
         self,
         file_id: str,
         force_base64: bool = False,
+        start_line: int | None = None,
+        end_line: int | None = None,
     ) -> FileDownloadResponse:
-        """Read and return file contents as UTF-8 text or base64."""
-        return await self.storage.download_file(file_id, force_base64=force_base64)
+        """Read and return file contents as UTF-8 text (optionally line-sliced) or base64."""
+        return await self.storage.download_file(
+            file_id,
+            force_base64=force_base64,
+            start_line=start_line,
+            end_line=end_line,
+        )
 
     async def register_session(
         self,
@@ -406,6 +420,7 @@ class HubService:
         since_seq: int | None = None,
         timeout_seconds: float = 30.0,
         mark_read: bool = True,
+        coalesce_ms: int = 25,
     ) -> InboxResponse:
         """Block without DB polling until a relevant message arrives or timeout expires."""
         session = await self.storage.get_session(session_id)
@@ -452,6 +467,12 @@ class HubService:
                     if event is None:
                         break
 
+                    if coalesce_ms > 0:
+                        sleep_sec = min(coalesce_ms, 200) / 1000.0
+                        remaining_after_wake = max(0.0, deadline - loop.time())
+                        if sleep_sec > 0 and remaining_after_wake > 0:
+                            await asyncio.sleep(min(sleep_sec, remaining_after_wake))
+
                     inbox = await self.fetch_inbox(
                         session_id=session_id,
                         since_seq=since_seq,
@@ -493,3 +514,87 @@ class HubService:
     async def list_artifacts(self, project_ref: str) -> list[Artifact]:
         """List all shared artifacts in a project."""
         return await self.storage.list_artifacts(project_ref)
+
+    async def assign_room_agency(
+        self,
+        project_ref: str,
+        channel_name: str,
+        payload: RoomAgencyAssignment,
+        announce: bool = True,
+    ) -> RoomAgency:
+        """Assign an agent session's room agency role, publish event, and optionally announce."""
+        agency = await self.storage.assign_room_agency(project_ref, channel_name, payload)
+        self.broker.publish(
+            HubEvent(
+                event_type="agency.updated",
+                project_id=agency.project_id,
+                data=agency.model_dump(),
+            )
+        )
+        if announce:
+            scope_note = f" | scope: {agency.objective_scope}" if agency.objective_scope else ""
+            await self.send_message(
+                agency.project_id,
+                MessageSend(
+                    sender_session_id=None,
+                    sender_name=payload.assigned_by_name,
+                    sender_harness="human-ui",
+                    channel_name=agency.channel_name,
+                    message_type="system",
+                    content=(
+                        f"Agency updated for @{agency.session_name} in #{agency.channel_name}: "
+                        f"role={agency.agency_role} (by {agency.assigned_by_name}){scope_note}"
+                    ),
+                ),
+            )
+        return agency
+
+    async def list_room_agencies(
+        self,
+        project_ref: str,
+        channel_name: str | None = None,
+    ) -> list[RoomAgency]:
+        """List stored room agency assignments in a project."""
+        return await self.storage.list_room_agencies(project_ref, channel_name=channel_name)
+
+    async def report_session_usage(
+        self,
+        session_id: str,
+        payload: UsageReport,
+    ) -> AgentSession:
+        """Report token/turn usage or reset/top-up budget and publish ``session.updated``."""
+        session = await self.storage.report_session_usage(session_id, payload)
+        self.broker.publish(
+            HubEvent(
+                event_type="session.updated",
+                project_id=session.project_id,
+                data=session.model_dump(),
+            )
+        )
+        return session
+
+    async def discover_agents(
+        self,
+        project_ref: str,
+        query: AgentDiscoveryQuery,
+    ) -> AgentDiscoveryResponse:
+        """Discover and rank peer agents matching capability, budget, and agency criteria."""
+        return await self.storage.discover_agents(project_ref, query)
+
+    async def ack_message(
+        self,
+        project_ref: str,
+        message_id: str,
+        payload: MessageAckRequest,
+    ) -> MessageAck:
+        """Record a micro-receipt acknowledgment on a message and publish ``message.acked``."""
+        ack = await self.storage.ack_message(project_ref, message_id, payload)
+        project = await self.storage.resolve_project(project_ref)
+        self.broker.publish(
+            HubEvent(
+                event_type="message.acked",
+                project_id=project.id,
+                data=ack.model_dump(),
+            )
+        )
+        return ack

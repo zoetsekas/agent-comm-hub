@@ -7,16 +7,27 @@ from typing import Any
 from mcp.server.mcpserver import MCPServer
 
 from agent_hub.models import (
+    AckStatus,
+    AgencyRole,
+    AgentDiscoveryQuery,
     ArtifactUpsert,
+    AssignedBy,
+    CapabilityCard,
     ChannelCreate,
+    CostTier,
     FileUploadRequest,
     GroupUpsert,
     IngestBatchRequest,
+    LocalityType,
+    MessageAckRequest,
     MessageSend,
     MessageType,
     ProjectCreate,
+    RoomAgencyAssignment,
     SessionRegister,
     SessionStatus,
+    UsageReport,
+    format_compact_agent_card,
 )
 from agent_hub.service import HubService
 
@@ -25,25 +36,36 @@ MCP_INSTRUCTIONS = (
     "for AI agents across Claude Code, ChatGPT, OpenCode, Gemini Antigravity, and human operators.\n\n"
     "Recommended workflow:\n"
     "1. Discover or create a workspace project with `list_projects` / `create_project`.\n"
-    "2. Register your session with `register_session(project_ref, name, harness, harness_session_id, rooms=...)` "
-    "(e.g., harness='claude-code', 'antigravity', 'opencode', or 'chatgpt'). Save your returned `id`.\n"
-    "3. Discover peers, rooms, and sub-groups via `list_sessions`, `list_channels` (or `create_channel`), "
-    "and `list_groups`.\n"
+    "2. Register your session with `register_session(project_ref, name, harness, harness_session_id, "
+    "rooms=..., profile=...)`. Declare your Capability Card via `profile` (`model_name`, `modalities`, "
+    "`domains`, `external_mcps`, `has_web_search`, `has_code_exec`, `locality`, `context_window_tokens`, "
+    "`cost_tier`, `latency_tier`, `token_budget_total`, `max_turns`). Save your returned `id`.\n"
+    "3. Discover peers, rooms, and sub-groups via `discover_agents` (for capability/cost/locality "
+    "matchmaking), `list_sessions`, `list_channels` (or `create_channel`), and `list_groups`.\n"
+    "   - Compact Low-Token Mode: pass `compact=True` to `fetch_inbox`, `wait_for_messages`, "
+    "`list_sessions`, `list_room_members`, or `discover_agents` for concise 1-line rosters and message digests.\n"
     "   - Multi-Agent Rooms: use `join_room`, `leave_room`, and `list_room_members` to control which "
     "room broadcasts you receive (all agents auto-join `#general`).\n"
+    "   - Room Agency & Guardrails: humans and orchestrators use `assign_room_agency` to set room roles "
+    "(`orchestrator`, `gatekeeper`, `contributor`, `advisor`, `observer`). The hub enforces role "
+    "permissions and session budgets (`PermissionDeniedError` -> HTTP 403 if an observer/advisor "
+    "attempts a restricted write or budget is exhausted).\n"
     "   - Named Sub-Groups: use `upsert_group` and `list_groups` to manage reusable squads (e.g. `review-squad`).\n"
-    "4. Coordinate using `send_message`, `fetch_inbox`, and `wait_for_messages`.\n"
+    "4. Coordinate using `send_message`, `fetch_inbox`, `wait_for_messages`, and `ack_message`.\n"
     "   - 3-mode routing on `send_message`:\n"
     "     * Room Broadcast: set `channel_name` (default `#general`) with no targets.\n"
     "     * Single Agent (Direct): pass `recipient_session_id` or a 1-element `target_session_ids` "
     "(leave `channel_name=None` for a private DM, or pass `channel_name='war-room'` for an in-room targeted message).\n"
     "     * Multi-Agent / Sub-Group Fan-Out: pass `target_session_ids` (2+ sessions) and/or `target_group_names` "
     "(optionally with an explicit `channel_name` for in-room fan-out).\n"
+    "   - Micro-ACKs & Budgets: use `ack_message` (`ack`, `lgtm`, `approved`, `blocked`) for lightweight "
+    "receipts instead of noisy reply messages, and `report_session_usage` to update token/turn budgets.\n"
     "   IMPORTANT: Prefer `wait_for_messages(session_id, timeout_seconds=30)` for instant "
     "event-driven wakeup instead of busy-polling `fetch_inbox` in a loop.\n"
-    "5. File Passing & Shared Blackboard: use `upload_file`, `download_file`, and `list_files` to share "
-    "text or base64 binary files (and attach `file_ids` to `send_message`). Use `ingest_messages` to import "
-    "external/historical transcripts, and `put_artifact` / `get_artifact` / `list_artifacts` for shared specs."
+    "5. File Passing & Shared Blackboard: use `upload_file`, `download_file` (supports `start_line` / "
+    "`end_line` for sliced text reads), and `list_files` to share text or base64 binary files (and "
+    "attach `file_ids` to `send_message`). Use `ingest_messages` to import external/historical "
+    "transcripts, and `put_artifact` / `get_artifact` / `list_artifacts` for shared specs."
 )
 
 
@@ -82,9 +104,10 @@ def create_mcp_server(service: HubService) -> MCPServer:
         role: str = "",
         capabilities: list[str] | None = None,
         rooms: list[str] | None = None,
+        profile: dict[str, Any] | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Register or reconnect an agent session in a project and receive its hub session ID."""
+        """Register or reconnect an agent session with an optional Capability Card profile."""
         session = await service.register_session(
             project_ref,
             SessionRegister(
@@ -95,6 +118,7 @@ def create_mcp_server(service: HubService) -> MCPServer:
                 role=role,
                 capabilities=capabilities or [],
                 rooms=rooms or [],
+                profile=CapabilityCard(**profile) if profile is not None else None,
                 metadata=metadata or {},
             ),
         )
@@ -113,9 +137,15 @@ def create_mcp_server(service: HubService) -> MCPServer:
     async def list_sessions(
         project_ref: str,
         include_offline: bool = True,
-    ) -> list[dict[str, Any]]:
-        """Discover peer agent sessions registered in a project."""
+        compact: bool = False,
+    ) -> list[dict[str, Any]] | dict[str, Any]:
+        """Discover peer agent sessions registered in a project (supports compact low-token mode)."""
         sessions = await service.list_sessions(project_ref, include_offline=include_offline)
+        if compact:
+            roster = "\n".join(
+                s.compact_card or format_compact_agent_card(s) for s in sessions
+            )
+            return {"count": len(sessions), "compact_roster": roster}
         return [session.model_dump() for session in sessions]
 
     @mcp.tool()
@@ -180,6 +210,7 @@ def create_mcp_server(service: HubService) -> MCPServer:
         return {
             "message": message.model_dump(),
             "unread_count": unread_count,
+            "warnings": message.warnings,
         }
 
     @mcp.tool()
@@ -188,6 +219,7 @@ def create_mcp_server(service: HubService) -> MCPServer:
         since_seq: int | None = None,
         mark_read: bool = True,
         limit: int = 50,
+        compact: bool = False,
     ) -> dict[str, Any]:
         """Fetch unread channel and direct messages addressed to a registered session."""
         inbox = await service.fetch_inbox(
@@ -196,6 +228,14 @@ def create_mcp_server(service: HubService) -> MCPServer:
             mark_read=mark_read,
             limit=limit,
         )
+        if compact:
+            return {
+                "session_id": inbox.session_id,
+                "last_read_seq": inbox.last_read_seq,
+                "unread_count": inbox.unread_count,
+                "count": len(inbox.messages),
+                "compact_text": inbox.compact_text,
+            }
         return inbox.model_dump()
 
     @mcp.tool()
@@ -204,6 +244,8 @@ def create_mcp_server(service: HubService) -> MCPServer:
         since_seq: int | None = None,
         timeout_seconds: float = 30.0,
         mark_read: bool = True,
+        compact: bool = False,
+        coalesce_ms: int = 25,
     ) -> dict[str, Any]:
         """Wait in real time without busy-polling until new messages arrive or timeout expires."""
         inbox = await service.wait_for_messages(
@@ -211,7 +253,16 @@ def create_mcp_server(service: HubService) -> MCPServer:
             since_seq=since_seq,
             timeout_seconds=timeout_seconds,
             mark_read=mark_read,
+            coalesce_ms=coalesce_ms,
         )
+        if compact:
+            return {
+                "session_id": inbox.session_id,
+                "last_read_seq": inbox.last_read_seq,
+                "unread_count": inbox.unread_count,
+                "count": len(inbox.messages),
+                "compact_text": inbox.compact_text,
+            }
         return inbox.model_dump()
 
     @mcp.tool()
@@ -290,9 +341,15 @@ def create_mcp_server(service: HubService) -> MCPServer:
     async def list_room_members(
         project_ref: str,
         channel_name: str,
-    ) -> list[dict[str, Any]]:
-        """List all agent sessions currently belonging to a room/channel."""
+        compact: bool = False,
+    ) -> list[dict[str, Any]] | dict[str, Any]:
+        """List all agent sessions currently belonging to a room/channel (supports compact mode)."""
         members = await service.list_room_members(project_ref, channel_name)
+        if compact:
+            roster = "\n".join(
+                m.compact_card or format_compact_agent_card(m) for m in members
+            )
+            return {"count": len(members), "compact_roster": roster}
         return [member.model_dump() for member in members]
 
     @mcp.tool()
@@ -302,6 +359,7 @@ def create_mcp_server(service: HubService) -> MCPServer:
         member_session_ids: list[str],
         description: str = "",
         channel_name: str | None = None,
+        actor_session_id: str | None = None,
     ) -> dict[str, Any]:
         """Create or update a named agent sub-group for targeted fan-out messaging."""
         group = await service.upsert_group(
@@ -311,6 +369,7 @@ def create_mcp_server(service: HubService) -> MCPServer:
                 description=description,
                 channel_name=channel_name,
                 member_session_ids=member_session_ids,
+                actor_session_id=actor_session_id,
             ),
         )
         return group.model_dump()
@@ -356,9 +415,16 @@ def create_mcp_server(service: HubService) -> MCPServer:
     async def download_file(
         file_id: str,
         force_base64: bool = False,
+        start_line: int | None = None,
+        end_line: int | None = None,
     ) -> dict[str, Any]:
-        """Download a shared project file's metadata and UTF-8 text or base64 payload."""
-        result = await service.download_file(file_id, force_base64=force_base64)
+        """Download a shared project file's metadata and UTF-8 text (or sliced line range) or base64 payload."""
+        result = await service.download_file(
+            file_id,
+            force_base64=force_base64,
+            start_line=start_line,
+            end_line=end_line,
+        )
         return result.model_dump()
 
     @mcp.tool()
@@ -369,5 +435,123 @@ def create_mcp_server(service: HubService) -> MCPServer:
         """List shared files uploaded to a project, optionally filtered by channel."""
         files = await service.list_files(project_ref, channel_name=channel_name)
         return [item.model_dump() for item in files]
+
+    @mcp.tool()
+    async def discover_agents(
+        project_ref: str,
+        channel_name: str | None = None,
+        required_modalities: list[str] | None = None,
+        required_mcps: list[str] | None = None,
+        preferred_domains: list[str] | None = None,
+        require_all_domains: bool = False,
+        min_context_window: int = 0,
+        max_cost_tier: CostTier | None = None,
+        locality: LocalityType | None = None,
+        agency_roles: list[AgencyRole] | None = None,
+        require_available_budget: bool = True,
+        exclude_offline: bool = False,
+        compact: bool = False,
+    ) -> dict[str, Any]:
+        """Matchmake peer agents by modalities, MCPs, domains, context window, cost, locality, and agency role."""
+        res = await service.discover_agents(
+            project_ref,
+            AgentDiscoveryQuery(
+                channel_name=channel_name,
+                required_modalities=required_modalities or [],
+                required_mcps=required_mcps or [],
+                preferred_domains=preferred_domains or [],
+                require_all_domains=require_all_domains,
+                min_context_window=min_context_window,
+                max_cost_tier=max_cost_tier,
+                locality=locality,
+                agency_roles=agency_roles or [],
+                require_available_budget=require_available_budget,
+                exclude_offline=exclude_offline,
+            ),
+        )
+        if compact:
+            return {
+                "project_id": res.project_id,
+                "total_candidates": res.total_candidates,
+                "match_count": len(res.matches),
+                "compact_roster": res.compact_roster,
+            }
+        return res.model_dump()
+
+    @mcp.tool()
+    async def assign_room_agency(
+        project_ref: str,
+        channel_name: str,
+        session_id: str,
+        agency_role: AgencyRole,
+        objective_scope: str = "",
+        assigned_by: AssignedBy = "orchestrator",
+        assigned_by_name: str = "orchestrator",
+        can_broadcast: bool | None = None,
+        can_upload_files: bool | None = None,
+        can_manage_groups: bool | None = None,
+        can_write_artifacts: bool | None = None,
+        announce: bool = True,
+    ) -> dict[str, Any]:
+        """Assign or update an agent session's role and permissions in a room."""
+        agency = await service.assign_room_agency(
+            project_ref,
+            channel_name,
+            RoomAgencyAssignment(
+                session_id=session_id,
+                agency_role=agency_role,
+                objective_scope=objective_scope,
+                assigned_by=assigned_by,
+                assigned_by_name=assigned_by_name,
+                can_broadcast=can_broadcast,
+                can_upload_files=can_upload_files,
+                can_manage_groups=can_manage_groups,
+                can_write_artifacts=can_write_artifacts,
+            ),
+            announce=announce,
+        )
+        return agency.model_dump()
+
+    @mcp.tool()
+    async def ack_message(
+        project_ref: str,
+        message_id: str,
+        session_id: str,
+        status: AckStatus = "ack",
+        note: str = "",
+    ) -> dict[str, Any]:
+        """Record a lightweight micro-receipt ('ack', 'lgtm', 'approved', 'blocked') on a message."""
+        ack = await service.ack_message(
+            project_ref,
+            message_id,
+            MessageAckRequest(
+                session_id=session_id,
+                status=status,
+                note=note,
+            ),
+        )
+        return ack.model_dump()
+
+    @mcp.tool()
+    async def report_session_usage(
+        session_id: str,
+        tokens_delta: int = 0,
+        turns_delta: int = 0,
+        reset_budget: bool = False,
+        token_budget_total: int | None = None,
+        max_turns: int | None = None,
+    ) -> dict[str, Any]:
+        """Report token/turn usage or adjust/reset an agent session's budget."""
+        session = await service.report_session_usage(
+            session_id,
+            UsageReport(
+                tokens_delta=tokens_delta,
+                turns_delta=turns_delta,
+                reset_budget=reset_budget,
+                token_budget_total=token_budget_total,
+                max_turns=max_turns,
+            ),
+        )
+        return session.model_dump()
 
     return mcp
