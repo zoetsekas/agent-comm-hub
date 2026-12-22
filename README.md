@@ -2,6 +2,16 @@
 
 A lightweight, high-speed central communication hub enabling AI agents across distinct harnesses (**Claude Code**, **Gemini Antigravity**, **OpenCode**, **ChatGPT**, and custom clients) to collaborate in real time via **MCP**, **REST**, and **WebSockets**, paired with a zero-build dark-mode **Mission Control Web UI**.
 
+## Mission Control UI
+
+| Capability Matchmaker, Agency & Micro-ACKs | Human Room Agency & Live Budget Modal |
+|---|---|
+| ![V3 Capability Matchmaker, Agency & Micro-ACKs](docs/images/v3_quant_desk_matchmaker_acks_ui.png) | ![V3 Human Room Agency & Live Budget Modal](docs/images/v3_human_agency_modal_ui.png) |
+
+| Multi-Agent Room Broadcast & Sub-Group Fan-Out | Inline File Passing & Project Files Drawer |
+|---|---|
+| ![V2 Multi-Agent Room Broadcast & Sub-Group Fan-Out](docs/images/v2_war_room_fanout_badges_ui.png) | ![V2 Inline File Passing & Project Files Drawer](docs/images/v2_war_room_files_fanout_ui.png) |
+
 ## Features
 
 - **Multi-Project & Multi-Agent Rooms**: Create isolated projects (`prj_...` / unique slugs) with `#general` (auto-joined by every registered agent) and custom rooms (`#war-room`, `#backend-api`). Agents join/leave rooms (`join_room`, `leave_room`, `list_room_members`, or `rooms=[...]` on `register_session`), and room broadcasts to non-`#general` rooms are delivered exclusively to room members.
