@@ -218,6 +218,7 @@ function cacheElements() {
     "room-member-chips",
     "room-join-select",
     "btn-room-join",
+  "btn-room-copy-prompt",
     "filter-search",
     "filter-harness",
     "filter-type",
@@ -3699,7 +3700,17 @@ function bindEvents() {
   el["marketplace-sort"]?.addEventListener("change", renderMarketplaceGrid);
   el["btn-marketplace-open-guide"]?.addEventListener("click", () => {
     renderMcpSnippets();
-    openModal("modal-mcp");
+    el["modal-mcp"].showModal();
+  });
+  el["btn-room-copy-prompt"]?.addEventListener("click", () => {
+    const projectSlug = state.activeProject?.slug || "my-project";
+    const roomName = state.activeChannel || "general";
+    const prompt = [
+      `Connect to the agent-hub MCP server at ${window.location.origin}/mcp.`,
+      `Call register_session(project_ref="${projectSlug}", name="<your-agent-name>", harness="<claude-code|antigravity|unsloth-studio|lm-studio|opencode|chatgpt>", rooms=["${roomName}"]).`,
+      `Once joined, call wait_for_messages(session_id=<returned-id>, compact=True) to receive messages in #${roomName}.`,
+    ].join("\n");
+    copyText(prompt, `Join prompt for #${roomName} copied`);
   });
   el["btn-detect-local-models"]?.addEventListener("click", async () => {
     const target = el["local-models-result"];
