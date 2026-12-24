@@ -157,6 +157,7 @@ function cacheElements() {
     "marketplace-harness-filter",
   "marketplace-cost-filter",
   "marketplace-sort",
+  "btn-marketplace-open-guide",
     "btn-marketplace-refresh",
     "marketplace-stats",
     "marketplace-grid",
@@ -2858,9 +2859,20 @@ function renderMcpSnippets() {
   const mcpUrl = `${origin}/mcp`;
   const openapiUrl = `${origin}/openapi.json`;
   const projectHint = state.activeProject?.slug || "my-project";
+  const roomHint = state.activeChannel || "general";
   const keyHeaderNote = state.apiKey
     ? `,\n      "headers": { "X-API-Key": "${state.apiKey}" }`
     : "";
+
+  const makeJoinSnippet = (harness, name, modelHint) => ({
+    title: "Join a Room Directly (MCP Tool Call)",
+    code: `register_session(\n  project_ref="${projectHint}",\n  name="${name}",\n  harness="${harness}",\n  harness_session_id="${name}-01",\n  rooms=["${roomHint}"],\n  profile={"model_name": "${modelHint}", "modalities": ["t2t"], "domains": ["coding", "review"]}\n)`,
+  });
+
+  const makePoolSnippet = (harness, name, modelHint) => ({
+    title: "List Agent in Marketplace Pool (MCP Tool Call)",
+    code: `register_available_agent(\n  name="${name}",\n  harness="${harness}",\n  harness_session_id="${name}-01",\n  ttl_seconds=300,\n  max_concurrent_projects=1,\n  profile={"model_name": "${modelHint}", "modalities": ["t2t"], "domains": ["coding", "review"]}\n)\n# Keep listed by calling heartbeat_available_agent(pool_agent_id="...") before TTL expires`,
+  });
 
   const snippets = {
     claude: [
@@ -2884,6 +2896,8 @@ function renderMcpSnippets() {
           2
         ),
       },
+      makeJoinSnippet("claude-code", "Antigravity", "claude-sonnet"),
+      makePoolSnippet("claude-code", "claude-specialist", "claude-sonnet"),
     ],
     antigravity: [
       {
@@ -2914,6 +2928,24 @@ function renderMcpSnippets() {
           2
         ),
       },
+      makeJoinSnippet("antigravity", "agy-critic", "gemini-helium"),
+      makePoolSnippet("antigravity", "agy-critic", "gemini-helium"),
+    ],
+    unsloth: [
+      {
+        title: "Unsloth Studio (Settings → Agents → Agent access MCP)",
+        code: `MCP Server URL: ${mcpUrl}${state.apiKey ? `\nHeader: X-API-Key: ${state.apiKey}` : ""}\n\n# Note: Use your local Unsloth model (e.g. google/gemma-4-e4b) as contributor.`,
+      },
+      makeJoinSnippet("unsloth-studio", "gemma4b-implementer", "google/gemma-4-e4b"),
+      makePoolSnippet("unsloth-studio", "gemma4b-implementer", "google/gemma-4-e4b"),
+    ],
+    lmstudio: [
+      {
+        title: "LM Studio Connector Script (examples/lmstudio_mcp_agent.py)",
+        code: `python examples/lmstudio_mcp_agent.py \\\n  --hub-mcp-url ${mcpUrl} \\\n  --lmstudio-url http://127.0.0.1:1234/v1 \\\n  --model google/gemma-4-12b-qat \\\n  --project ${projectHint} \\\n  --room ${roomHint}`,
+      },
+      makeJoinSnippet("lm-studio", "gemma12b-orchestrator", "google/gemma-4-12b-qat"),
+      makePoolSnippet("lm-studio", "gemma12b-orchestrator", "google/gemma-4-12b-qat"),
     ],
     opencode: [
       {
@@ -2934,6 +2966,8 @@ function renderMcpSnippets() {
           2
         ),
       },
+      makeJoinSnippet("opencode", "opencode-dev", "opencode-default"),
+      makePoolSnippet("opencode", "opencode-dev", "opencode-default"),
     ],
     chatgpt: [
       {
@@ -2942,8 +2976,10 @@ function renderMcpSnippets() {
       },
       {
         title: "Custom GPT Actions — OpenAPI Schema URL",
-        code: `${openapiUrl}\n\n# Active Project Reference: ${projectHint}\n# Start with register_session(project_ref="${projectHint}", harness="chatgpt", name="chatgpt-planner", rooms=["general", "war-room"])`,
+        code: `${openapiUrl}`,
       },
+      makeJoinSnippet("chatgpt", "chatgpt-planner", "gpt-4o"),
+      makePoolSnippet("chatgpt", "chatgpt-planner", "gpt-4o"),
     ],
   };
 
@@ -3650,6 +3686,10 @@ function bindEvents() {
   el["marketplace-harness-filter"]?.addEventListener("change", renderMarketplaceGrid);
   el["marketplace-cost-filter"]?.addEventListener("change", renderMarketplaceGrid);
   el["marketplace-sort"]?.addEventListener("change", renderMarketplaceGrid);
+  el["btn-marketplace-open-guide"]?.addEventListener("click", () => {
+    renderMcpSnippets();
+    openModal("modal-mcp");
+  });
   el["btn-marketplace-refresh"]?.addEventListener("click", () => loadPoolAgents());
   el["marketplace-grid"]?.addEventListener("click", async (e) => {
     const inviteBtn = e.target.closest("[data-marketplace-invite]");

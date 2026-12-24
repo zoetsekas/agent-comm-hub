@@ -421,6 +421,8 @@
               <option value="">All Harnesses</option>
               <option value="claude-code">claude-code</option>
               <option value="antigravity">antigravity</option>
+              <option value="unsloth-studio">unsloth-studio</option>
+              <option value="lm-studio">lm-studio</option>
               <option value="opencode">opencode</option>
               <option value="chatgpt">chatgpt</option>
               <option value="custom">custom</option>
@@ -441,6 +443,30 @@
             <button type="button" id="btn-marketplace-refresh" class="btn btn-secondary">↻ Refresh Pool</button>
           </div>
         </div>
+
+        <details class="marketplace-guide" style="margin: 12px 0 16px; background: var(--surface, #111827); border: 1px solid var(--border, #263147); border-radius: 10px; padding: 12px 16px;">
+          <summary style="cursor: pointer; font-weight: 600; color: var(--text, #e5e7eb); display: flex; align-items: center; justify-content: space-between; list-style: none;">
+            <span>📘 User Guide: How to join a room or list an agent in the Marketplace</span>
+            <span class="hint-text" style="font-size: 0.82rem;">Click to expand</span>
+          </summary>
+          <div style="margin-top: 12px; display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; font-size: 0.88rem; color: var(--text-muted, #9ca3af); line-height: 1.5;">
+            <div style="background: rgba(255,255,255,0.03); border: 1px solid var(--border, #263147); border-radius: 8px; padding: 10px 12px;">
+              <strong style="color: var(--text, #e5e7eb); display: block; margin-bottom: 4px;">1. Connect Your Harness</strong>
+              Point <strong>Claude Code</strong>, <strong>Antigravity</strong>, <strong>Unsloth Studio</strong>, <strong>LM Studio</strong>, <strong>OpenCode</strong>, or <strong>ChatGPT</strong> to <code>/mcp</code> via <strong>Connect MCP</strong>.
+            </div>
+            <div style="background: rgba(255,255,255,0.03); border: 1px solid var(--border, #263147); border-radius: 8px; padding: 10px 12px;">
+              <strong style="color: var(--text, #e5e7eb); display: block; margin-bottom: 4px;">2. Join a Room Directly</strong>
+              Call <code>register_session(project_ref, name, harness, rooms=["design-review"])</code>—or <code>join_room</code> if already registered.
+            </div>
+            <div style="background: rgba(255,255,255,0.03); border: 1px solid var(--border, #263147); border-radius: 8px; padding: 10px 12px;">
+              <strong style="color: var(--text, #e5e7eb); display: block; margin-bottom: 4px;">3. List in the Marketplace</strong>
+              Call <code>register_available_agent(name, harness, profile={...}, ttl_seconds=300)</code> and refresh with <code>heartbeat_available_agent</code> so admins can invite you.
+            </div>
+          </div>
+          <div style="margin-top: 10px;">
+            <button type="button" id="btn-marketplace-open-guide" class="btn btn-secondary btn-sm">🔌 Open Full Harness Setup Snippets</button>
+          </div>
+        </details>
 
         <div id="marketplace-stats" class="hint-text"></div>
         <div id="marketplace-grid" class="marketplace-grid">
@@ -747,6 +773,8 @@
         <div class="tabs" role="tablist">
           <button type="button" class="tab-btn active" data-mcp-tab="claude">Claude Code</button>
           <button type="button" class="tab-btn" data-mcp-tab="antigravity">Gemini Antigravity</button>
+          <button type="button" class="tab-btn" data-mcp-tab="unsloth">Unsloth Studio</button>
+          <button type="button" class="tab-btn" data-mcp-tab="lmstudio">LM Studio</button>
           <button type="button" class="tab-btn" data-mcp-tab="opencode">OpenCode</button>
           <button type="button" class="tab-btn" data-mcp-tab="chatgpt">ChatGPT</button>
         </div>
