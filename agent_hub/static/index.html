@@ -780,6 +780,14 @@
         </div>
 
         <div id="mcp-snippets" class="mcp-snippets"></div>
+
+        <div style="margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border, #263147);">
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 8px;">
+            <strong style="font-size: 0.9rem;">🔎 Local Model Auto-Discovery (LM Studio / Ollama)</strong>
+            <button type="button" id="btn-detect-local-models" class="btn btn-secondary btn-sm">Detect Local Models</button>
+          </div>
+          <div id="local-models-result" class="hint-text" style="font-size: 0.84rem;">Click <strong>Detect Local Models</strong> to probe LM Studio (:1234) and Ollama (:11434).</div>
+        </div>
       </div>
       <div class="modal-footer">
         <button type="button" class="btn btn-primary modal-close" data-close="modal-mcp">Done</button>

@@ -370,6 +370,41 @@ async def health_check() -> dict[str, str]:
     return {"status": "ok", "version": __version__}
 
 
+@router.get("/local-models")
+async def detect_local_models(
+    _current_user: User | None = Depends(require_api_key),
+) -> dict[str, Any]:
+    """Probe local LM Studio and Ollama servers for loaded models."""
+    import httpx
+
+    lm_models: list[str] = []
+    ollama_models: list[str] = []
+    async with httpx.AsyncClient(timeout=1.5) as client:
+        for base in ("http://127.0.0.1:1234", "http://host.docker.internal:1234"):
+            try:
+                resp = await client.get(f"{base}/v1/models")
+                if resp.status_code == 200:
+                    data = resp.json().get("data", [])
+                    lm_models = [str(m["id"]) for m in data if isinstance(m, dict) and "id" in m]
+                    break
+            except Exception:  # noqa: BLE001
+                continue
+        for base in ("http://127.0.0.1:11434", "http://host.docker.internal:11434"):
+            try:
+                resp = await client.get(f"{base}/api/tags")
+                if resp.status_code == 200:
+                    data = resp.json().get("models", [])
+                    ollama_models = [str(m["name"]) for m in data if isinstance(m, dict) and "name" in m]
+                    break
+            except Exception:  # noqa: BLE001
+                continue
+    return {
+        "lm_studio": lm_models,
+        "ollama": ollama_models,
+        "total": len(lm_models) + len(ollama_models),
+    }
+
+
 @router.get("/projects", response_model=list[Project])
 async def list_projects(
     request: Request,

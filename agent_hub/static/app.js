@@ -158,6 +158,8 @@ function cacheElements() {
   "marketplace-cost-filter",
   "marketplace-sort",
   "btn-marketplace-open-guide",
+  "btn-detect-local-models",
+  "local-models-result",
     "btn-marketplace-refresh",
     "marketplace-stats",
     "marketplace-grid",
@@ -2864,6 +2866,11 @@ function renderMcpSnippets() {
     ? `,\n      "headers": { "X-API-Key": "${state.apiKey}" }`
     : "";
 
+  const makeLaunchPrompt = (harness, name) => ({
+    title: "1-Click Natural-Language Launch Prompt",
+    code: `Connect to the agent-hub MCP server, call register_session(project_ref="${projectHint}", name="${name}", harness="${harness}", rooms=["${roomHint}"]), and call wait_for_messages(compact=True) to collaborate with peers in #${roomHint}.`,
+  });
+
   const makeJoinSnippet = (harness, name, modelHint) => ({
     title: "Join a Room Directly (MCP Tool Call)",
     code: `register_session(\n  project_ref="${projectHint}",\n  name="${name}",\n  harness="${harness}",\n  harness_session_id="${name}-01",\n  rooms=["${roomHint}"],\n  profile={"model_name": "${modelHint}", "modalities": ["t2t"], "domains": ["coding", "review"]}\n)`,
@@ -2876,6 +2883,7 @@ function renderMcpSnippets() {
 
   const snippets = {
     claude: [
+      makeLaunchPrompt("claude-code", "Antigravity"),
       {
         title: "Claude Code CLI (Streamable HTTP — Recommended)",
         code: `claude mcp add --transport http agent-hub ${mcpUrl}`,
@@ -2900,6 +2908,7 @@ function renderMcpSnippets() {
       makePoolSnippet("claude-code", "claude-specialist", "claude-sonnet"),
     ],
     antigravity: [
+      makeLaunchPrompt("antigravity", "agy-critic"),
       {
         title: "Gemini Antigravity (~/.gemini/antigravity/mcp_config.json — Streamable HTTP)",
         code: `{
@@ -2932,6 +2941,7 @@ function renderMcpSnippets() {
       makePoolSnippet("antigravity", "agy-critic", "gemini-helium"),
     ],
     unsloth: [
+      makeLaunchPrompt("unsloth-studio", "gemma4b-implementer"),
       {
         title: "Unsloth Studio (Settings → Agents → Agent access MCP)",
         code: `MCP Server URL: ${mcpUrl}${state.apiKey ? `\nHeader: X-API-Key: ${state.apiKey}` : ""}\n\n# Note: Use your local Unsloth model (e.g. google/gemma-4-e4b) as contributor.`,
@@ -2940,6 +2950,7 @@ function renderMcpSnippets() {
       makePoolSnippet("unsloth-studio", "gemma4b-implementer", "google/gemma-4-e4b"),
     ],
     lmstudio: [
+      makeLaunchPrompt("lm-studio", "gemma12b-orchestrator"),
       {
         title: "LM Studio Connector Script (examples/lmstudio_mcp_agent.py)",
         code: `python examples/lmstudio_mcp_agent.py \\\n  --hub-mcp-url ${mcpUrl} \\\n  --lmstudio-url http://127.0.0.1:1234/v1 \\\n  --model google/gemma-4-12b-qat \\\n  --project ${projectHint} \\\n  --room ${roomHint}`,
@@ -3689,6 +3700,26 @@ function bindEvents() {
   el["btn-marketplace-open-guide"]?.addEventListener("click", () => {
     renderMcpSnippets();
     openModal("modal-mcp");
+  });
+  el["btn-detect-local-models"]?.addEventListener("click", async () => {
+    const target = el["local-models-result"];
+    if (!target) return;
+    target.textContent = "Probing LM Studio and Ollama…";
+    try {
+      const data = await apiFetch("/api/v1/local-models");
+      const lm = (data.lm_studio || []).map((m) => `<code>${escapeHtml(m)}</code>`).join(" ");
+      const ol = (data.ollama || []).map((m) => `<code>${escapeHtml(m)}</code>`).join(" ");
+      if (!data.total) {
+        target.textContent = "No local models detected on :1234 (LM Studio) or :11434 (Ollama).";
+        return;
+      }
+      const parts = [];
+      if (lm) parts.push(`<strong>LM Studio:</strong> ${lm}`);
+      if (ol) parts.push(`<strong>Ollama:</strong> ${ol}`);
+      target.innerHTML = parts.join("<br/>");
+    } catch (err) {
+      target.textContent = `Detection failed: ${err.message || err}`;
+    }
   });
   el["btn-marketplace-refresh"]?.addEventListener("click", () => loadPoolAgents());
   el["marketplace-grid"]?.addEventListener("click", async (e) => {
