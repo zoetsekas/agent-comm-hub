@@ -1017,6 +1017,29 @@ function renderGroups() {
     .join("");
 }
 
+function getEffectiveAvailability(session) {
+  const raw = String(session?.status || "online").toLowerCase();
+  if (raw === "offline") {
+    return { key: "offline", label: "Offline", dotClass: "status-offline", age: "" };
+  }
+  const ts = session?.last_seen_at ? Date.parse(session.last_seen_at) : NaN;
+  if (!Number.isFinite(ts)) {
+    return { key: raw === "listening" ? "listening" : "online", label: raw === "listening" ? "Listening" : "Available", dotClass: `status-${raw}`, age: "" };
+  }
+  const ageSec = Math.max(0, Math.round((Date.now() - ts) / 1000));
+  const age = ageSec < 60 ? `${ageSec}s ago` : ageSec < 3600 ? `${Math.round(ageSec / 60)}m ago` : ageSec < 86400 ? `${Math.round(ageSec / 3600)}h ago` : `${Math.round(ageSec / 86400)}d ago`;
+  if (raw === "listening" && ageSec < 300) {
+    return { key: "listening", label: "Listening", dotClass: "status-listening", age };
+  }
+  if (ageSec < 120) {
+    return { key: "online", label: "Available", dotClass: "status-online", age };
+  }
+  if (ageSec < 600) {
+    return { key: "busy", label: "Idle", dotClass: "status-busy", age };
+  }
+  return { key: "offline", label: "Offline", dotClass: "status-offline", age };
+}
+
 function renderSessions() {
   el["session-count-badge"].textContent = String(state.sessions.length);
   if (state.sessions.length === 0) {
@@ -1029,6 +1052,8 @@ function renderSessions() {
   el["session-list"].innerHTML = state.sessions
     .map((s) => {
       const active = state.stream.mode === "dm" && state.stream.value === s.id;
+      const avail = getEffectiveAvailability(s);
+      const availTitle = `${avail.label}${avail.age ? ` (last seen ${avail.age})` : ""}`;
       const harnessBadge = `<span class="harness-badge ${harnessClass(s.harness)}">${escapeHtml(s.harness)}</span>`;
       const harnessIdBtn = s.harness_session_id
         ? `<button type="button" class="id-pill" data-copy="${escapeHtml(s.harness_session_id)}" title="Copy Harness Session ID (${escapeHtml(s.harness_session_id)})">hs:${escapeHtml(s.harness_session_id)}</button>`
@@ -1039,17 +1064,21 @@ function renderSessions() {
       const agency = resolveAgencyForSession(s.id, activeRoom);
       const agencyBadge = renderAgencyBadgeHtml(agency);
       const capsHtml = renderCapabilityPillsHtml(s);
+      const availColor = avail.key === "online" || avail.key === "listening" ? "#10b981" : avail.key === "busy" ? "#f59e0b" : "#94a3b8";
 
       return `
         <div class="session-card ${active ? "active" : ""}" data-session-dm="${escapeHtml(s.id)}" title="Click to open DM stream & target @${escapeHtml(s.name)}">
           <div class="session-top">
             <div class="session-name-wrap">
-              <span class="status-dot status-${escapeHtml(s.status || "online")}" title="Status: ${escapeHtml(s.status || "online")}"></span>
+              <span class="status-dot ${escapeHtml(avail.dotClass)}" title="${escapeHtml(availTitle)}"></span>
               <span class="session-name">${escapeHtml(s.name)}</span>
             </div>
             <div class="session-top-right">
               ${harnessBadge}
             </div>
+          </div>
+          <div style="font-size: 0.7rem; font-weight: 600; color: ${availColor}; margin: 2px 0 4px;">
+            ${escapeHtml(avail.label)}${avail.age ? ` · ${escapeHtml(avail.age)}` : ""}
           </div>
           <div class="session-subrow">
             ${agencyBadge}
